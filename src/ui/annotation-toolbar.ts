@@ -265,16 +265,10 @@ export function createAnnotationToolbar(
 			const label = `Reading appearance: ${appearanceLabel}`;
 			appearance.setAttribute('aria-label', label);
 			setTooltip(appearance, label);
-			if (saveStatus.status === 'idle') {
+			if (saveStatus.status !== 'error') {
 				saveStatusEl.hidden = true;
 				saveStatusEl.disabled = true;
 				delete saveStatusEl.dataset.state;
-			} else if (saveStatus.status === 'saving') {
-				saveStatusEl.hidden = false;
-				saveStatusEl.disabled = true;
-				saveStatusEl.dataset.state = 'saving';
-				saveStatusEl.setAttribute('aria-label', 'Saving annotations…');
-				setTooltip(saveStatusEl, 'Saving annotations…');
 			} else {
 				saveStatusEl.hidden = false;
 				saveStatusEl.disabled = false;
