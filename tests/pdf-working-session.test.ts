@@ -6,7 +6,7 @@ import {
 	verifyIncrementalTail,
 	type AddHighlightOptions,
 } from '../src/annotate';
-import { PdfSessionManager, type PdfSaveStatus, type SessionFileLike } from '../src/pdf-working-session';
+import { PdfDiskChangedBeforeWriteError, PdfSessionManager, type PdfSaveStatus, type SessionFileLike } from '../src/pdf-working-session';
 import { fingerprintPdfBytes } from '../src/pdf-in-place';
 import { loadPdfjsDoc, makeFixturePdfBytes } from './helpers/pdf-fixture';
 
@@ -30,6 +30,7 @@ function createHarness(initialBytes: Uint8Array, options?: { debounceMs?: number
 	let current = true;
 	const writes: Uint8Array[] = [];
 	const conflicts: string[] = [];
+	const recover = vi.fn(async (_file: SessionFileLike, _bytes: Uint8Array) => 'recovery.pdf');
 	const visualSyncs: { flushRevision: number; pages: number[] }[] = [];
 	const dropped: string[] = [];
 	const historyEvents: string[] = [];
@@ -48,7 +49,8 @@ function createHarness(initialBytes: Uint8Array, options?: { debounceMs?: number
 		{
 			readBinary,
 			writeBinary,
-			isFileCurrent: () => current,
+			isFileCurrent: (_file, path) => current && path === file.path,
+			writeConflictCopy: recover,
 			onExternalConflict: (_f, _path, reason) => { conflicts.push(reason); },
 			onHistoryChanged: (_f, path) => { historyEvents.push(path); },
 			onSaveStatusChanged: (_f, path) => { saveStatuses.push(manager.getSaveStatus(path).status); },
@@ -65,6 +67,7 @@ function createHarness(initialBytes: Uint8Array, options?: { debounceMs?: number
 		writeBinary,
 		writes,
 		conflicts,
+		recover,
 		visualSyncs,
 		dropped,
 		historyEvents,
@@ -267,13 +270,173 @@ describe('PdfSessionManager incremental saves, batching, conflicts, and undo/red
 		const externalBytes = await externalDoc.save();
 		h.setDiskBytes(externalBytes);
 
-		await h.manager.flushNow(h.file.path);
+		await expect(h.manager.flushNow(h.file.path)).rejects.toThrow(/recovery\.pdf/i);
 
 		expect(h.writeBinary).not.toHaveBeenCalled();
 		expect(h.readBinary).toHaveBeenCalledTimes(2);
 		expect(h.conflicts).toHaveLength(1);
 		expect(h.diskBytes()).toEqual(externalBytes);
 		expect(h.manager.hasSession(h.file.path)).toBe(false);
+		const recovered = await PDFDocument.load(h.recover.mock.calls[0]![1]);
+		expect(recovered.getPage(0).node.lookupMaybe(PDFName.of('Annots'), PDFArray)?.size()).toBe(1);
+		h.manager.disposeAll();
+	});
+
+	it('retains dirty edits when writing the conflict copy fails and recovers on retry', async () => {
+		const h = createHarness(await makeFixturePdfBytes(), { debounceMs: 5000, maxWaitMs: 10000 });
+		await h.manager.mutate(h.file, { kind: 'add-highlights', optionsList: [makeHighlight(0, 220)] });
+		const remote = await PDFDocument.create();
+		remote.addPage();
+		h.setDiskBytes(await remote.save());
+		h.recover.mockRejectedValueOnce(new Error('vault is full'));
+		await expect(h.manager.flushNow(h.file.path)).rejects.toThrow(/vault is full/);
+		expect(h.manager.isDirty(h.file.path)).toBe(true);
+		expect(h.writeBinary).not.toHaveBeenCalled();
+		await expect(h.manager.flushNow(h.file.path)).rejects.toThrow(/recovery\.pdf/i);
+		expect(h.manager.hasSession(h.file.path)).toBe(false);
+		h.manager.disposeAll();
+	});
+
+	it('reports the same recovered conflict to overlapping flush requests', async () => {
+		const h = createHarness(await makeFixturePdfBytes(), { debounceMs: 5000, maxWaitMs: 10000 });
+		await h.manager.mutate(h.file, { kind: 'add-highlights', optionsList: [makeHighlight(0, 220)] });
+		const remote = await PDFDocument.create();
+		remote.addPage();
+		h.setDiskBytes(await remote.save());
+		let finish!: (path: string) => void;
+		h.recover.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+		const first = h.manager.flushNow(h.file.path);
+		await vi.waitFor(() => expect(finish).toBeDefined());
+		const requests = Promise.allSettled([first, h.manager.flushNow(h.file.path)]);
+		finish('recovery.pdf');
+		expect((await requests).map(({ status }) => status)).toEqual(['rejected', 'rejected']);
+		expect(h.recover).toHaveBeenCalledOnce();
+		h.manager.disposeAll();
+	});
+
+	it('rechecks disk and recovers immediately if write preparation was invalidated', async () => {
+		const h = createHarness(await makeFixturePdfBytes(), { debounceMs: 5000, maxWaitMs: 10000 });
+		await h.manager.mutate(h.file, { kind: 'add-highlights', optionsList: [makeHighlight(0, 220)] });
+		const remote = await PDFDocument.create();
+		remote.addPage();
+		const bytes = await remote.save();
+		h.writeBinary.mockImplementationOnce(async () => {
+			h.setDiskBytes(bytes);
+			throw new PdfDiskChangedBeforeWriteError();
+		});
+		await expect(h.manager.flushNow(h.file.path)).rejects.toThrow(/recovery\.pdf/);
+		expect(h.diskBytes()).toEqual(bytes);
+		expect(h.writes).toHaveLength(0);
+		expect(h.recover).toHaveBeenCalledOnce();
+		h.manager.disposeAll();
+	});
+
+	it('checks external modify notifications even when both file statistics are unchanged', async () => {
+		const h = createHarness(await makeFixturePdfBytes(), { debounceMs: 5000, maxWaitMs: 10000 });
+		await h.manager.mutate(h.file, { kind: 'add-highlights', optionsList: [makeHighlight(0, 220)] });
+		await h.manager.flushNow(h.file.path);
+		await h.manager.mutate(h.file, { kind: 'add-highlights', optionsList: [makeHighlight(0, 150)] });
+		const external = h.diskBytes().slice();
+		external[10] = external[10]! ^ 1;
+		const mtime = h.file.stat.mtime;
+		h.setDiskBytes(external);
+		h.file.stat.mtime = mtime;
+		h.manager.onExternalModify(h.file.path, external.byteLength);
+		await expect(h.manager.flushNow(h.file.path)).rejects.toThrow(/recovery\.pdf/);
+		expect(h.writes).toHaveLength(1);
+		expect(h.diskBytes()).toEqual(external);
+		h.manager.disposeAll();
+	});
+
+	it('recovers if a notified external update replaces the completed write during viewer refresh', async () => {
+		const h = createHarness(await makeFixturePdfBytes(), { debounceMs: 5000, maxWaitMs: 10000 });
+		await h.manager.mutate(h.file, { kind: 'add-highlights', optionsList: [makeHighlight(0, 220)] });
+		const remote = await PDFDocument.create();
+		remote.addPage();
+		const external = await remote.save();
+		const write = h.writeBinary.getMockImplementation()!;
+		h.writeBinary.mockImplementationOnce(async (...args) => {
+			args[2].markOwnWriteStarted(h.file.stat.mtime + 10);
+			await write(...args);
+			h.setDiskBytes(external);
+			h.manager.onExternalModify(h.file.path, h.file.stat.size);
+		});
+		await expect(h.manager.flushNow(h.file.path)).rejects.toThrow(/recovery\.pdf/);
+		expect(h.recover).toHaveBeenCalledOnce();
+		expect(h.diskBytes()).toEqual(external);
+		h.manager.disposeAll();
+	});
+
+	it('recovers pending edits if their source is removed', async () => {
+		const h = createHarness(await makeFixturePdfBytes(), { debounceMs: 5000, maxWaitMs: 10000 });
+		await h.manager.mutate(h.file, { kind: 'add-highlights', optionsList: [makeHighlight(0, 220)] });
+		h.setCurrent(false);
+		h.manager.onFileRemoved(h.file.path);
+		await vi.waitFor(() => expect(h.manager.hasSession(h.file.path)).toBe(false));
+		expect(h.writeBinary).not.toHaveBeenCalled();
+		expect(h.recover).toHaveBeenCalledOnce();
+		h.manager.disposeAll();
+	});
+
+	it('carries queued edits and undo history to the new path on rename', async () => {
+		const h = createHarness(await makeFixturePdfBytes(), { debounceMs: 5000, maxWaitMs: 10000 });
+		await h.manager.mutate(h.file, { kind: 'add-highlights', optionsList: [makeHighlight(0, 220)] });
+		const oldPath = h.file.path;
+		h.file.path = 'moved/article.pdf';
+		h.manager.onPathRenamed(oldPath);
+		expect(h.manager.hasSession(oldPath)).toBe(false);
+		expect(h.manager.historyStatus(h.file, h.file.path).canUndo).toBe(true);
+		await h.manager.flushAllDirty();
+		const saved = await PDFDocument.load(h.diskBytes());
+		expect(saved.getPage(0).node.lookupMaybe(PDFName.of('Annots'), PDFArray)?.size()).toBe(1);
+		expect(h.writes).toHaveLength(1);
+		h.manager.disposeAll();
+	});
+
+	it('rechecks a renamed clean session when verification at its old path fails', async () => {
+		const h = createHarness(await makeFixturePdfBytes(), { debounceMs: 5000, maxWaitMs: 10000 });
+		await h.manager.mutate(h.file, { kind: 'add-highlights', optionsList: [makeHighlight(0, 220)] });
+		await h.manager.flushNow(h.file.path);
+		let fail!: (error: Error) => void;
+		h.readBinary.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
+		h.file.stat.mtime++;
+		h.manager.onExternalModify(h.file.path, h.file.stat.size);
+		const old = h.file.path;
+		h.file.path = 'moved/article.pdf';
+		h.manager.onPathRenamed(old);
+		fail(new Error('old path is gone'));
+		await vi.waitFor(() => expect(h.readBinary).toHaveBeenCalledTimes(3));
+		expect(h.manager.historyStatus(h.file, h.file.path).canUndo).toBe(true);
+		h.manager.disposeAll();
+	});
+
+	it('keeps an annotation submitted before a rename interrupts a cold open', async () => {
+		const h = createHarness(await makeFixturePdfBytes(), { debounceMs: 5000, maxWaitMs: 10000 });
+		let release!: (bytes: Uint8Array) => void;
+		h.readBinary.mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
+		const annotate = h.manager.mutate(h.file, { kind: 'add-highlights', optionsList: [makeHighlight(0, 220)] });
+		const old = h.file.path;
+		h.file.path = 'moved/article.pdf';
+		h.manager.onPathRenamed(old);
+		release(h.diskBytes());
+		expect((await annotate).changed).toBe(true);
+		await h.manager.flushAllDirty();
+		expect(h.writes).toHaveLength(1);
+		h.manager.disposeAll();
+	});
+
+	it('cancels parsing when an idle warm read overlaps selection and serves a queued edit', async () => {
+		const h = createHarness(await makeFixturePdfBytes(), { debounceMs: 5000, maxWaitMs: 10000 });
+		let release!: (bytes: Uint8Array) => void;
+		h.readBinary.mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
+		let idle = true;
+		const warm = h.manager.warmSession(h.file, () => idle);
+		const annotate = h.manager.mutate(h.file, { kind: 'add-highlights', optionsList: [makeHighlight(0, 220)] });
+		idle = false;
+		release(h.diskBytes());
+		expect(await warm).toBe(false);
+		expect((await annotate).changed).toBe(true);
+		expect(h.readBinary).toHaveBeenCalledTimes(2);
 		h.manager.disposeAll();
 	});
 
@@ -444,6 +607,34 @@ describe('PdfSessionManager incremental saves, batching, conflicts, and undo/red
 		expect(freshPane?.pages).toEqual([0]);
 		const reopen = await PDFDocument.load(freshPane!.bytes);
 		expect(reopen.getPage(0).node.lookupMaybe(PDFName.of('Annots'), PDFArray)?.size()).toBe(1);
+		h.manager.disposeAll();
+	});
+
+	it('keeps an older baked edit in pane refresh metadata when its save was superseded', async () => {
+		const doc = await PDFDocument.create();
+		doc.addPage([400, 300]);
+		doc.addPage([400, 300]);
+		const source = createHarness(await doc.save({ useObjectStreams: false }));
+		await source.manager.mutate(source.file, { kind: 'add-highlights', optionsList: [makeHighlight(0, 220)] });
+		await source.manager.flushNow(source.file.path);
+		const h = createHarness(source.diskBytes(), { debounceMs: 5000, maxWaitMs: 10000 });
+		source.manager.disposeAll();
+		const index = await h.manager.getHighlightIndex(h.file, 0);
+		await h.manager.mutate(h.file, { kind: 'recolor', target: index.get(0)![0]!.target!, color: GREEN });
+		const write = h.writeBinary.getMockImplementation()!;
+		let release!: () => void;
+		h.writeBinary.mockImplementationOnce(async (...args) => {
+			await new Promise<void>((resolve) => { release = resolve; });
+			await write(...args);
+		});
+		const flushing = h.manager.flushNow(h.file.path);
+		await vi.waitFor(() => expect(release).toBeDefined());
+		await h.manager.mutate(h.file, { kind: 'add-highlights', optionsList: [makeHighlight(1, 180)] });
+		release();
+		await flushing;
+		expect((await h.manager.getViewProjection(h.file.path))?.canvasRevisions).toEqual(new Map([[0, 1]]));
+		await h.manager.flushNow(h.file.path);
+		expect(h.writeBinary.mock.calls[1]![2].canvasRevisions).toEqual(new Map([[0, 1]]));
 		h.manager.disposeAll();
 	});
 
@@ -743,6 +934,47 @@ describe('PdfSessionManager incremental saves, batching, conflicts, and undo/red
 		expect(manager.hasSession('a.pdf')).toBe(false);
 		expect(manager.hasSession('b.pdf')).toBe(true);
 		expect(manager.hasSession('c.pdf')).toBe(true);
+		openFiles.delete(files[1]!);
+		manager.trimCleanSessions();
+		expect(manager.historyStatus(files[1]!, 'b.pdf').canUndo).toBe(true);
+		manager.disposeAll();
+	});
+
+	it('suspends the model of a clean inactive open PDF and preserves its overlay and undo on resume', async () => {
+		const base = await makeFixturePdfBytes();
+		const a = { path: 'a.pdf', stat: { mtime: 1, size: base.byteLength } };
+		const b = { path: 'b.pdf', stat: { mtime: 1, size: base.byteLength } };
+		const disk = new Map([[a, base], [b, base]]);
+		const readBinary = vi.fn(async (file: typeof a) => disk.get(file)!.slice());
+		let active = a;
+		const manager = new PdfSessionManager({
+			readBinary,
+			writeBinary: async (file, bytes) => {
+				disk.set(file, bytes);
+				file.stat = { mtime: file.stat.mtime + 1, size: bytes.byteLength };
+			},
+			isFileCurrent: () => true,
+			isOpen: () => true,
+			isActive: (file) => file === active,
+			onExternalConflict: vi.fn(),
+		}, { maxOpenSessions: 1 });
+		for (const file of [a, b]) {
+			active = file;
+			await manager.mutate(file, { kind: 'add-highlights', optionsList: [makeHighlight(0, 220)] });
+			await manager.flushNow(file.path);
+		}
+		expect(manager.getPendingOverlays(a.path)).toHaveLength(1);
+		expect(manager.hasLoadedSession(a.path)).toBe(false);
+		expect(manager.historyStatus(a, a.path).canUndo).toBe(true);
+		active = a;
+		const projection = await manager.getViewProjection(a.path);
+		const projected = await PDFDocument.load(projection!.bytes);
+		expect(projected.getPage(0).node.lookupMaybe(PDFName.of('Annots'), PDFArray)?.size()).toBe(0);
+		await manager.undoOrRedo(a, 'undo');
+		expect(readBinary.mock.calls.filter(([file]) => file === a)).toHaveLength(2);
+		expect(manager.getPendingOverlays(a.path)).toHaveLength(0);
+		await manager.undoOrRedo(a, 'redo');
+		expect(manager.getPendingOverlays(a.path)).toHaveLength(1);
 		manager.disposeAll();
 	});
 });

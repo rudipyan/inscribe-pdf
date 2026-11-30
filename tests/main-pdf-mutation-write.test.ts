@@ -109,7 +109,7 @@ describe('PDF mutation final byte check', () => {
 describe('session disk writes', () => {
 	function context() {
 		return {
-			fingerprint: 'verified', pagesToRefresh: [], flushRevision: 1, alreadyVisuallyRefreshed: true,
+			fingerprint: 'verified', pagesToRefresh: [], canvasRevisions: new Map<number, number>(), flushRevision: 1, alreadyVisuallyRefreshed: true,
 			isRevisionCurrent: () => true, isDiskStatCurrent: vi.fn(() => true), markOwnWriteStarted: vi.fn(),
 		};
 	}
@@ -132,10 +132,101 @@ describe('session disk writes', () => {
 		const f = setup();
 		const visualBytes = new Uint8Array([3]);
 		await f.plugin.writeSessionBytesToDisk(f.file, new Uint8Array([2]), {
-			...context(), pagesToRefresh: [0], alreadyVisuallyRefreshed: false, visualBytes,
+			...context(), pagesToRefresh: [0], canvasRevisions: new Map([[0, 1]]), alreadyVisuallyRefreshed: false, visualBytes,
 		});
 		expect(f.stored()).toEqual(new Uint8Array([2]));
 		expect(f.view.refreshAnnotationsInPlace).toHaveBeenCalledExactlyOnceWith(visualBytes, [0], f.token);
+	});
+
+	it('refreshes a second pane for a baked page already repainted in the first pane', async () => {
+		const f = setup();
+		const second = { ...f.view, containerEl: {} as HTMLElement, refreshAnnotationsInPlace: vi.fn(async () => 'refreshed') };
+		const document = {};
+		const acknowledge = vi.fn(() => true);
+		Object.assign(f.view, { getRenderDocumentIdentity: () => document, acknowledgeInPlacePdfWrite: acknowledge });
+		Object.assign(second, { acknowledgeInPlacePdfWrite: vi.fn(() => true) });
+		f.plugin.pendingHighlightOverlays.set(f.view.containerEl, {
+			file: f.file, document, canvasRevisions: new Map([[0, 1]]), overlay: { sync: vi.fn() },
+		});
+		internals.views.push(second);
+		const visualBytes = new Uint8Array([3]);
+		await f.plugin.writeSessionBytesToDisk(f.file, new Uint8Array([2]), {
+			...context(), canvasRevisions: new Map([[0, 1]]), visualBytes,
+		});
+		expect(acknowledge).toHaveBeenCalledWith(f.token);
+		expect(f.view.refreshAnnotationsInPlace).not.toHaveBeenCalled();
+		expect(second.refreshAnnotationsInPlace).toHaveBeenCalledExactlyOnceWith(visualBytes, [0], f.token);
+	});
+
+	it('keeps new overlays off a stale canvas and catches up after an in-flight projection', async () => {
+		const f = setup();
+		const document = {};
+		const desired = new Map([[0, 1]]);
+		const initial = { refKey: '1:0', pageIndex: 0 };
+		const replacement = { refKey: '2:0', pageIndex: 0 };
+		const newer = { refKey: '3:0', pageIndex: 0 };
+		let entries = [replacement];
+		const paint = vi.fn();
+		let release!: (status: 'refreshed') => void;
+		const refresh = vi.fn(async () => 'refreshed');
+		refresh.mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
+		Object.assign(f.view, { getRenderDocumentIdentity: () => document, refreshViewFromMemoryBytes: refresh });
+		f.plugin.pdfSessions = {
+			getPendingOverlays: () => entries,
+			hasViewProjection: () => true,
+			getCanvasRevisions: () => desired,
+			getViewProjection: async () => ({
+				bytes: new Uint8Array([desired.get(0)!]), pages: [0], canvasRevisions: new Map(desired),
+				isDiskCurrent: () => true,
+			}),
+		};
+		f.plugin.pendingHighlightOverlays.set(f.view.containerEl, {
+			file: f.file, document, canvasRevisions: new Map(), overlay: { sync: paint }, entries: [initial],
+		});
+
+		f.plugin.syncPendingHighlightOverlays([f.view], false);
+		await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+		expect(paint).toHaveBeenLastCalledWith([initial]);
+		desired.set(0, 2);
+		entries = [newer];
+		f.plugin.syncPendingHighlightOverlays([f.view], false);
+		expect(refresh).toHaveBeenCalledOnce();
+		release('refreshed');
+		await vi.waitFor(() => expect(paint).toHaveBeenLastCalledWith([newer]));
+		expect(refresh.mock.calls).toHaveLength(2);
+		expect(paint).not.toHaveBeenCalledWith([replacement]);
+	});
+
+	it('reprojects overlay-only changes when the native document reloads during projection', async () => {
+		const f = setup();
+		let document = {};
+		const initial = { refKey: '1:0', pageIndex: 0 };
+		const newer = { refKey: '2:0', pageIndex: 0 };
+		const paint = vi.fn();
+		let release!: () => void;
+		const projection = { bytes: new Uint8Array([1]), pages: [0], canvasRevisions: new Map(), isDiskCurrent: () => true };
+		const getProjection = vi.fn(async () => projection);
+		getProjection.mockImplementationOnce(async () => {
+			await new Promise<void>((resolve) => { release = resolve; });
+			return projection;
+		});
+		const refresh = vi.fn(async () => 'refreshed');
+		Object.assign(f.view, { getRenderDocumentIdentity: () => document, refreshViewFromMemoryBytes: refresh });
+		f.plugin.pdfSessions = {
+			getPendingOverlays: () => [initial, newer],
+			hasViewProjection: () => true,
+			getCanvasRevisions: () => new Map(),
+			getViewProjection: getProjection,
+		};
+		f.plugin.pendingHighlightOverlays.set(f.view.containerEl, {
+			file: f.file, document: {}, canvasRevisions: new Map(), overlay: { sync: paint }, entries: [],
+		});
+		f.plugin.syncPendingHighlightOverlays([f.view], false);
+		document = {};
+		release();
+		await vi.waitFor(() => expect(paint).toHaveBeenLastCalledWith([initial, newer]));
+		expect(getProjection).toHaveBeenCalledTimes(2);
+		expect(refresh).toHaveBeenCalledOnce();
 	});
 
 	it('does not overwrite a file that changed while arming the reload guard', async () => {

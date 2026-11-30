@@ -13,8 +13,8 @@ vi.mock('../src/ui/icon-popup', async importOriginal => ({
   buttons,
  })),
 }));
-vi.mock('../src/obsidian-pdf-internals', async importOriginal => ({ ...await importOriginal<typeof import('../src/obsidian-pdf-internals')>(), getActivePdfView: vi.fn(() => null) }));
-import { getActivePdfView } from '../src/obsidian-pdf-internals';
+vi.mock('../src/obsidian-pdf-internals', async importOriginal => ({ ...await importOriginal<typeof import('../src/obsidian-pdf-internals')>(), getActivePdfView: vi.fn(() => null), getAllPdfViews: vi.fn(() => []) }));
+import { getActivePdfView, getAllPdfViews } from '../src/obsidian-pdf-internals';
 import StudyPdf from '../src/main';
 import { showIconPopup } from '../src/ui/icon-popup';
 import { createSelectionOverlay } from '../src/ui/selection-overlay';
@@ -126,6 +126,22 @@ it('coalesces scroll and native selection events into one visual frame, then can
 it('leaves Pencil selectionchange painting to its gesture batch', () => {
  const f = fixture(); f.plugin.refreshSelectionOverlay = vi.fn(); f.plugin.pencilGesture = {};
  f.fire('selectionchange'); expect(f.frames.size).toBe(0); expect(f.plugin.refreshSelectionOverlay).not.toHaveBeenCalled();
+});
+
+it('defers a scheduled PDF prewarm until active Pencil selection ends', async () => {
+ const f = fixture();
+ const file = Object.assign(f.view.file, { stat: { size: 12 } });
+ Object.assign(f.doc, { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+ f.plugin.app.workspace = { containerEl: { ownerDocument: f.doc }, getActiveFile: () => file };
+ f.plugin.pdfSessions = { warmSession: vi.fn(async () => {}) };
+ vi.mocked(getAllPdfViews).mockReturnValueOnce([f.view as never]);
+ f.plugin.schedulePdfSessionPrewarm(file);
+ f.plugin.pencilGesture = {};
+ await vi.advanceTimersByTimeAsync(2000);
+ expect(f.plugin.pdfSessions.warmSession).not.toHaveBeenCalled();
+ f.plugin.pencilGesture = null;
+ await vi.advanceTimersByTimeAsync(2000);
+ expect(f.plugin.pdfSessions.warmSession).toHaveBeenCalledExactlyOnceWith(file, expect.any(Function));
 });
 
 it('does not commit from selectionchange silence or a swallowed/cancelled handle event', async () => {

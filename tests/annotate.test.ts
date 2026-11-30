@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { PDFDocument, PDFName, PDFArray, PDFRawStream, PDFString, EncryptedPDFError } from '@cantoo/pdf-lib';
+import { PDFDocument, PDFName, PDFArray, PDFDict, PDFNumber, PDFRawStream, PDFString, EncryptedPDFError } from '@cantoo/pdf-lib';
 import {
 	addHighlightAnnotations,
 	buildHighlightIndex,
@@ -612,6 +612,39 @@ describe('removeHighlightForTarget', () => {
 		}]);
 
 		expect(await countHighlights(result, 0)).toBe(2);
+	});
+
+	it('keeps both pieces of an older highlight outside a new selection', async () => {
+		const box = { left: 10, right: 100, top: 220, bottom: 200 };
+		const old = await addHighlightAnnotation(await makeFixturePdfBytes(), {
+			pageIndex: 0, quadPoints: [10, 220, 100, 220, 10, 200, 100, 200], box,
+			color: YELLOW, quote: 'old text across the entire highlight',
+		});
+		const green = { r: 0, g: 1, b: 0 };
+		const next = await replaceOverlappingHighlightAnnotations(old, [{
+			pageIndex: 0, quadPoints: [40, 220, 60, 220, 40, 200, 60, 200],
+			box: { ...box, left: 40, right: 60 }, color: green, quote: 'new text',
+		}]);
+		const index = await buildHighlightIndex(next);
+		for (const x of [20, 80]) {
+			expect(findHighlightsInIndexAtPoint(index, 0, { x, y: 210 })).toMatchObject([{ currentColor: YELLOW, quote: null }]);
+		}
+		expect(findHighlightsInIndexAtPoint(index, 0, { x: 50, y: 210 })).toMatchObject([{ currentColor: green, quote: 'new text' }]);
+	});
+
+	it('keeps the remaining highlight opacity when it is only specified by the appearance stream', async () => {
+		const box = { left: 10, right: 100, top: 220, bottom: 200 };
+		const old = await PDFDocument.load(await addHighlightAnnotation(await makeFixturePdfBytes(), {
+			pageIndex: 0, quadPoints: [10, 220, 100, 220, 10, 200, 100, 200], box, color: YELLOW, opacity: 0.2,
+		}));
+		const oldAnnotations = old.getPage(0).node.lookup(PDFName.of('Annots'), PDFArray);
+		oldAnnotations.lookup(0, PDFDict).delete(PDFName.of('CA'));
+		const next = await PDFDocument.load(await replaceOverlappingHighlightAnnotations(await old.save(), [{
+			pageIndex: 0, quadPoints: [40, 220, 60, 220, 40, 200, 60, 200],
+			box: { ...box, left: 40, right: 60 }, color: { r: 0, g: 1, b: 0 },
+		}]));
+		const annotations = next.getPage(0).node.lookup(PDFName.of('Annots'), PDFArray);
+		expect(annotations.lookup(1, PDFDict).lookup(PDFName.of('CA'), PDFNumber).asNumber()).toBe(0.2);
 	});
 
 	it('adds highlights on a page with no annotations at all', async () => {

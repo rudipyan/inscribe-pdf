@@ -24,7 +24,7 @@ import { canCopyHighlight, copyPdfHighlightText } from './pdf-highlight-copy';
 import { createPdfLinkReturn, type PdfLinkReturnController } from './pdf-link-return';
 import { showHighlightPreview, letPreviewPaint } from './ui/highlight-preview';
 import { PendingHighlightOverlay } from './ui/pending-highlight-overlay';
-import { PdfSessionManager, type PdfSessionWriteContext,
+import { PdfDiskChangedBeforeWriteError, PdfSaveConflictError, PdfSessionManager, type PendingOverlayEntry, type PdfSessionWriteContext,
 	type SessionMutationResult, type SessionUndoResult } from './pdf-working-session';
 import { shouldKeepPressForGesture } from './tap-gesture';
 import {
@@ -207,9 +207,21 @@ interface PdfFocusModeState {
 	returnFocusEl: HTMLElement | null;
 }
 
+interface PdfOverlayViewState {
+	file: TFile;
+	overlay: PendingHighlightOverlay;
+	unwatch: (() => void) | null;
+	document: unknown;
+	canvasRevisions: Map<number, number>;
+	entries: readonly PendingOverlayEntry[];
+	projecting?: { document: unknown; done?: Promise<void>; retry?: boolean };
+	unsupportedDocument?: unknown;
+}
+
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-	// .buffer alone could include extra bytes if the array were a view over a
-	// larger buffer; slice to exactly what pdf-lib actually returned.
+	if (bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
+		return bytes.buffer;
+	}
 	return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 }
 
@@ -472,7 +484,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 	private readonly pdfLinkReturns = new Map<HTMLElement, { file: TFile; controller: PdfLinkReturnController }>();
 	private readonly annotationHistory = new PdfAnnotationHistory<TFile>();
 	private pdfSessions: PdfSessionManager<TFile> | null = null;
-	private readonly pendingHighlightOverlays = new Map<HTMLElement, { file: TFile; overlay: PendingHighlightOverlay; unwatch: (() => void) | null; document: unknown; projecting?: { document: unknown; done?: Promise<void> }; unsupportedDocument?: unknown }>();
+	private readonly pendingHighlightOverlays = new Map<HTMLElement, PdfOverlayViewState>();
 	private readonly pendingPreviews = new Set<{ dispose(): void }>();
 	private readonly activeHighlightActions = new Set<AbortController>();
 	private readonly pendingHighlights = new Set<Promise<HighlightTarget | undefined>>();
@@ -592,16 +604,16 @@ export default class PdfHighlighterPlugin extends Plugin {
 			}
 		}));
 		this.registerEvent(this.app.vault.on('rename', (file, oldPath) => {
+			this.pdfSessions?.onPathRenamed(oldPath);
+			this.invalidateHighlightIndex();
 			if (!(file instanceof TFile)) return;
-			this.pdfSessions?.onFileRemovedOrRenamed(oldPath);
-			this.clearPendingOverlaysForPath(oldPath);
 			this.annotationHistory.clearPath(oldPath);
 			this.annotationHistory.clearFile(file);
 			this.refreshAnnotationToolbars();
 		}));
 		this.registerEvent(this.app.vault.on('delete', (file) => {
+			this.pdfSessions?.onFileRemoved(file.path);
 			if (!(file instanceof TFile)) return;
-			this.pdfSessions?.onFileRemovedOrRenamed(file.path);
 			this.clearPendingOverlaysForPath(file.path);
 			this.annotationHistory.clearPath(file.path);
 			this.annotationHistory.clearFile(file);
@@ -647,6 +659,9 @@ export default class PdfHighlighterPlugin extends Plugin {
 				if (state.leafEl !== activeLeafEl) this.exitPdfFocusMode(ownerDocument, false);
 			}
 			this.flushClosedPdfSessions();
+			if (Platform.isIosApp && leaf?.view instanceof FileView && leaf.view.file?.extension.toLowerCase() === 'pdf') {
+				this.schedulePdfSessionPrewarm(leaf.view.file);
+			}
 		}));
 
 		this.bindPdfDocumentInteractions(document);
@@ -3089,6 +3104,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 				new Notice(`Exported ${entries.length} highlight${entries.length === 1 ? '' : 's'} to ${notePath}.`);
 			});
 		} catch (err) {
+			if (err instanceof PdfSaveConflictError) return;
 			new Notice(`Inscribe PDF: could not export highlights — ${(err as Error).message}`);
 		}
 	}
@@ -3142,6 +3158,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 				new Notice(`Exported ${entries.length} selected highlight${entries.length === 1 ? '' : 's'} to ${notePath}.`);
 			});
 		} catch (err) {
+			if (err instanceof PdfSaveConflictError) return;
 			new Notice(`Inscribe PDF: could not export selected highlights — ${(err as Error).message}`);
 		}
 	}
@@ -3211,6 +3228,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 				new Notice(`Inscribe PDF: ${parts.join(', ')} in ${notePath}.`);
 			});
 		} catch (err) {
+			if (err instanceof PdfSaveConflictError) return;
 			new Notice(`Inscribe PDF: could not sync flashcards — ${(err as Error).message}`);
 		}
 	}
@@ -3309,7 +3327,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 			ownerWindow.addEventListener('pagehide', abortAction, { once: true });
 			ownerWindow.addEventListener('beforeunload', abortAction, { once: true });
 			if (this.pdfSessions) {
-				const coldSession = !this.pdfSessions.hasSession(capture.path);
+				const coldSession = !this.pdfSessions.hasLoadedSession(capture.path);
 				if (coldSession) {
 					const previews = segments.flatMap((segment) => {
 						return segment.textLayer.isConnected
@@ -3813,6 +3831,22 @@ export default class PdfHighlighterPlugin extends Plugin {
 			writeBinary: async (file, bytes, context) => {
 				await this.writeSessionBytesToDisk(file, bytes, context);
 			},
+			writeConflictCopy: async (file, bytes) => {
+				const slash = file.path.lastIndexOf('/');
+				const parent = file.path.slice(0, Math.max(0, slash));
+				const stem = file.path.slice(slash + 1).replace(/\.pdf$/i, '');
+				const folder = parent && this.app.vault.getAbstractFileByPath(parent) ? parent + '/' : '';
+				const data = toArrayBuffer(bytes);
+				for (let suffix = 1; ; suffix++) {
+					const path = `${folder}${stem} (Inscribe recovery${suffix > 1 ? ` ${suffix}` : ''}).pdf`;
+					if (this.app.vault.getAbstractFileByPath(path)) continue;
+					try {
+						return (await this.app.vault.createBinary(path, data)).path;
+					} catch (error) {
+						if (!this.app.vault.getAbstractFileByPath(path)) throw error;
+					}
+				}
+			},
 			isFileCurrent: (file, path) => file.path === path && this.app.vault.getAbstractFileByPath(path) === file,
 			onExternalConflict: async (file, path, reason) => {
 				this.clearPendingOverlaysForPath(path);
@@ -3836,6 +3870,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 				if (!this.isUnloading) this.refreshAnnotationToolbars();
 			},
 			isOpen: (file) => this.app.workspace.getLeavesOfType('pdf').some(({ view }) => view instanceof FileView && view.file === file),
+			isActive: Platform.isIosApp ? (file) => this.app.workspace.getActiveFile() === file : undefined,
 			onDiskVerified: (file) => {
 				if (this.isUnloading) return;
 				try { this.syncPendingHighlightOverlays(getAllPdfViews(this.app).filter((view) => view.file === file), false); }
@@ -3857,7 +3892,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 		const path = normalizeVaultRelativePath(file.path);
 		await this.pdfMutationCoordinator.runExclusive(path, async () => {
 			if (this.app.vault.getAbstractFileByPath(path) !== file) {
-				throw new Error(`PDF is no longer at "${path}".`);
+				throw new PdfDiskChangedBeforeWriteError(`PDF is no longer at "${path}".`);
 			}
 			let views: ActivePdfView[];
 			try {
@@ -3907,7 +3942,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 						}
 					}
 				}
-				if (!context.isDiskStatCurrent()) throw new Error('The PDF changed while preparing the background save. Recheck the disk version before writing.');
+				if (!context.isDiskStatCurrent()) throw new PdfDiskChangedBeforeWriteError('The PDF changed while preparing the background save.');
 				context.markOwnWriteStarted(writeMtime);
 				await this.app.vault.modifyBinary(file, toArrayBuffer(bytes), { mtime: writeMtime });
 			} catch (error) {
@@ -3920,32 +3955,54 @@ export default class PdfHighlighterPlugin extends Plugin {
 				return;
 			}
 
-			await Promise.all(inPlace.map(async ({ view, token }) => {
+			await Promise.allSettled(inPlace.map(async ({ view, token }) => {
 				if (this.isUnloading) return;
-				if (context.alreadyVisuallyRefreshed || context.pagesToRefresh.length === 0 || !context.isRevisionCurrent()) {
-					if (view.acknowledgeInPlacePdfWrite?.(token)) return;
-					if (!context.isRevisionCurrent()) return;
-				}
 				const state = this.pendingHighlightOverlays.get(view.containerEl);
-				await state?.projecting?.done;
+				while (state?.projecting?.done && context.isRevisionCurrent() && !this.isUnloading) {
+					await state.projecting.done;
+				}
 				if (!context.isRevisionCurrent() || this.isUnloading) {
 					view.acknowledgeInPlacePdfWrite?.(token);
 					return;
 				}
-				const attempt = { document: state?.document };
+				let baselineIsCurrent = !state;
+				try { baselineIsCurrent ||= state?.document === view.getRenderDocumentIdentity?.(); }
+				catch { /* A closed pane has no current rendering baseline. */ }
+				const pagesToRefresh = [...context.canvasRevisions].filter(([page, revision]) =>
+					!baselineIsCurrent || (state?.canvasRevisions.get(page) ?? 0) < revision).map(([page]) => page);
+				if (!pagesToRefresh.length && view.acknowledgeInPlacePdfWrite?.(token)) {
+					this.syncPendingHighlightOverlays([view], false);
+					return;
+				}
+				const attempt: NonNullable<PdfOverlayViewState['projecting']> = { document: state?.document };
 				if (state) state.projecting = attempt;
 				let result: Awaited<ReturnType<ActivePdfView['refreshAnnotationsInPlace']>> = 'unavailable';
 				try {
-					const baselineIsCurrent = !state || state.document === view.getRenderDocumentIdentity?.();
-					if (context.visualBytes && baselineIsCurrent && !state?.unsupportedDocument) {
-						result = await view.refreshAnnotationsInPlace(context.visualBytes, context.pagesToRefresh, token);
-						if (result === 'refreshed' && state) state.document = view.getRenderDocumentIdentity?.();
+					if (pagesToRefresh.length && baselineIsCurrent &&
+						(state?.unsupportedDocument === undefined || state.unsupportedDocument !== state.document)) {
+						const visualBytes = context.visualBytes ?? await context.getVisualBytes?.();
+						if (!context.isRevisionCurrent() || this.isUnloading) {
+							view.acknowledgeInPlacePdfWrite?.(token);
+							return;
+						}
+						if (visualBytes) result = await view.refreshAnnotationsInPlace(visualBytes, pagesToRefresh, token);
+						if (result === 'refreshed' && state) {
+							state.document = view.getRenderDocumentIdentity?.();
+							for (const page of pagesToRefresh) state.canvasRevisions.set(page, context.canvasRevisions.get(page)!);
+						}
 					}
 				} catch { result = 'unavailable'; }
-				finally { if (state?.projecting === attempt) state.projecting = undefined; }
+				finally {
+					if (state?.projecting === attempt) {
+						state.projecting = undefined;
+						if (attempt.retry && (result !== 'unavailable' || !context.isRevisionCurrent())) {
+							this.syncPendingHighlightOverlays([view], false);
+						}
+					}
+				}
 				if (result === 'refreshed') {
-					state?.overlay.sync(this.pdfSessions?.getPendingOverlays(path) ?? []);
-					this.noteMarkerViews.get(view.containerEl)?.watcher?.refresh(context.pagesToRefresh);
+					this.syncPendingHighlightOverlays([view], false);
+					this.noteMarkerViews.get(view.containerEl)?.watcher?.refresh(pagesToRefresh);
 					return;
 				}
 				if (result === 'superseded' || this.isUnloading) return;
@@ -3979,57 +4036,17 @@ export default class PdfHighlighterPlugin extends Plugin {
 		} catch {
 			return;
 		}
-		this.syncPendingHighlightOverlays(views, false);
+		const seed = result.memoryBytes ? { revision: result.revision, bytes: result.memoryBytes } : undefined;
+		this.syncPendingHighlightOverlays(views, false, seed);
 		for (const view of views) {
 			this.noteMarkerViews.get(view.containerEl)?.watcher?.refresh(result.changedPageIndexes);
 		}
-		if (result.visualMode === 'overlay-only' || !result.memoryBytes || views.length === 0) return;
-		const memoryBytes = result.memoryBytes;
-		const refreshPromises = views.map(async (view) => {
-			const state = this.pendingHighlightOverlays.get(view.containerEl);
-			// A newly opened pane has its own projection, including all affected pages.
-			if (state?.projecting) return 'unavailable' as const;
-			const attempt = { document: state?.document };
-			if (state) state.projecting = attempt;
-			try {
-				const status = await view.refreshViewFromMemoryBytes?.(memoryBytes, result.changedPageIndexes) ?? 'unavailable';
-				if (!this.isUnloading && status === 'refreshed') {
-					if (state) state.document = view.getRenderDocumentIdentity?.();
-					this.noteMarkerViews.get(view.containerEl)?.watcher?.refresh(result.changedPageIndexes);
-				}
-				return status;
-			} catch { return 'unavailable' as const; }
-			finally {
-				if (state?.projecting === attempt) {
-					state.projecting = undefined;
-					state.overlay.sync(this.pdfSessions?.getPendingOverlays(file.path) ?? []);
-				}
-			}
-		});
-		void Promise.all(refreshPromises).then((statuses) => {
-			if (this.isUnloading || !this.pdfSessions || statuses.length === 0) return;
-			if (statuses.every((status) => status === 'refreshed')) {
-				const remaining = this.pdfSessions.confirmVisualRefresh(
-					file.path,
-					result.changedPageIndexes,
-					result.revision,
-				);
-				for (const view of views) {
-					const overlayState = this.pendingHighlightOverlays.get(view.containerEl);
-					if (overlayState?.file === file && !overlayState.projecting) overlayState.overlay.sync(remaining);
-				}
-				return;
-			}
-			if (statuses.some((status) => status === 'unavailable')) {
-				void this.pdfSessions.flushNow(file.path).catch(() => {});
-			}
-		});
 	}
 
 	private schedulePdfSessionPrewarm(file: TFile): void {
 		this.cancelSessionPrewarm?.();
 		const sessions = this.pdfSessions;
-		if (this.isUnloading || !sessions) return;
+		if (this.isUnloading || !sessions || sessions.hasLoadedSession?.(file.path)) return;
 		const maxBytes = Platform.isIosApp ? 25 * 1024 * 1024 : 100 * 1024 * 1024;
 		if (file.stat.size > maxBytes) return;
 		const doc = this.app.workspace.containerEl.ownerDocument;
@@ -4038,6 +4055,8 @@ export default class PdfHighlighterPlugin extends Plugin {
 		let timer = 0;
 		let idle = 0;
 		let cancelled = false;
+		let warming = false;
+		let generation = 0;
 		const stop = () => {
 			cancelled = true;
 			win.clearTimeout(timer);
@@ -4045,16 +4064,45 @@ export default class PdfHighlighterPlugin extends Plugin {
 			doc.removeEventListener('scroll', schedule, true);
 			if (this.cancelSessionPrewarm === stop) this.cancelSessionPrewarm = undefined;
 		};
+		const selecting = () => {
+			if (this.pencilGesture || this.pendingStylusTouch || this.mouseSelectionDown || this.hasActiveTouchContacts()) return true;
+			if (!Platform.isIosApp) return false;
+			try {
+				const view = getActivePdfView(this.app);
+				return view?.file === file && this.getOwnedNativeSelection(view) !== null;
+			} catch { return false; }
+		};
+		const canWarm = () => !this.isUnloading && this.pdfSessions === sessions && doc.visibilityState !== 'hidden' &&
+			(!Platform.isIosApp || this.app.workspace.getActiveFile() === file);
 		const warm = () => {
 			if (cancelled) return;
-			stop();
-			if (this.isUnloading || this.pdfSessions !== sessions || doc.visibilityState === 'hidden') return;
+			idle = 0;
+			if (!canWarm()) {
+				stop();
+				return;
+			}
+			if (selecting() || warming) {
+				schedule();
+				return;
+			}
 			try {
-				if (!getAllPdfViews(this.app).some((view) => view.file === file)) return;
-			} catch { return; }
-			void sessions.warmSession(file).catch(() => {});
+				if (!getAllPdfViews(this.app).some((view) => view.file === file)) {
+					stop();
+					return;
+				}
+			} catch { stop(); return; }
+			warming = true;
+			const request = generation;
+			void sessions.warmSession(file, () => !cancelled && generation === request && canWarm() && !selecting())
+				.then((warmed) => {
+					warming = false;
+					if (cancelled) return;
+					if (warmed === false && canWarm()) schedule();
+					else stop();
+				}, stop);
 		};
 		const schedule = () => {
+			generation++;
 			win.clearTimeout(timer);
 			if (idle) win.cancelIdleCallback?.(idle);
 			timer = win.setTimeout(() => {
@@ -4075,79 +4123,135 @@ export default class PdfHighlighterPlugin extends Plugin {
 		const overlay = new PendingHighlightOverlay(view);
 		const unwatch = view.watchPageRenderEvents?.(() => {
 			const state = this.pendingHighlightOverlays.get(view.containerEl);
-			// Rendering while one of our document swaps is already in flight must
-			// not start a second swap and invalidate the first.
-			if (state?.file !== view.file || state.projecting || this.isUnloading) return;
+			if (state?.file !== view.file || this.isUnloading) return;
 			let document: unknown;
 			try { document = view.getRenderDocumentIdentity?.(); } catch { return; }
+			if (state.projecting) {
+				if (document && document !== state.projecting.document) state.projecting.retry = true;
+				return;
+			}
 			if (document && state.document !== document && state.unsupportedDocument !== document) {
 				this.syncPendingHighlightOverlays([view], false);
 			}
 		}) ?? null;
-		this.pendingHighlightOverlays.set(view.containerEl, { file: view.file, overlay, unwatch, document: undefined });
+		this.pendingHighlightOverlays.set(view.containerEl, { file: view.file, overlay, unwatch, document: undefined, canvasRevisions: new Map(), entries: [] });
 		return overlay;
 	}
 
-	private syncPendingHighlightOverlays(views: ActivePdfView[], prune = true): void {
-		const liveViews = new Map(views.map((view) => [view.containerEl, view] as const));
-		for (const [containerEl, state] of this.pendingHighlightOverlays) {
-			if (!prune) break;
-			const live = liveViews.get(containerEl);
-			if (live && live.file === state.file) continue;
-			state.unwatch?.();
-			state.overlay.dispose();
-			this.pendingHighlightOverlays.delete(containerEl);
-		}
-		if (!this.pdfSessions) return;
-		for (const view of views) {
-			const entries = this.pdfSessions.getPendingOverlays(view.file.path);
-			const previous = this.pendingHighlightOverlays.get(view.containerEl);
-			let document: unknown;
-			try { document = view.getRenderDocumentIdentity?.() ?? view.getPdfJsDocument?.(); } catch { continue; }
-			if (!previous && !entries.length && !this.pdfSessions.hasViewProjection?.(view.file.path)) continue;
-			if (previous?.document === document && previous) {
-				if (!previous.projecting) previous.overlay.sync(entries);
-				continue;
+	private syncPendingHighlightOverlays(
+		views: ActivePdfView[],
+		prune = true,
+		seed?: { revision: number; bytes: Uint8Array },
+	): void {
+		if (prune) {
+			const liveViews = new Map(views.map((view) => [view.containerEl, view.file] as const));
+			for (const [container, state] of this.pendingHighlightOverlays) {
+				if (liveViews.get(container) === state.file) continue;
+				state.unwatch?.();
+				state.overlay.dispose();
+				this.pendingHighlightOverlays.delete(container);
 			}
+		}
+		const sessions = this.pdfSessions;
+		if (!sessions) return;
+		for (const view of views) {
+			const path = view.file.path;
+			const entries = sessions.getPendingOverlays(path);
+			const previous = this.pendingHighlightOverlays.get(view.containerEl);
+			const canProject = sessions.hasViewProjection(path);
+			if (!previous && !entries.length && !canProject) continue;
+			const readDocument = () => view.getRenderDocumentIdentity?.() ?? view.getPdfJsDocument?.();
+			let document: unknown;
+			try { document = readDocument(); } catch { continue; }
+			const sameDocument = previous?.file === view.file && previous.document === document;
 			const overlay = this.ensurePendingOverlayForView(view);
 			const state = this.pendingHighlightOverlays.get(view.containerEl)!;
-			if (!this.pdfSessions.hasViewProjection?.(view.file.path)) {
+			const wanted = sessions.getCanvasRevisions(path);
+			if (sameDocument) {
+				this.updatePaneOverlays(state, entries, wanted);
+				if (![...wanted].some(([page, revision]) => (state.canvasRevisions.get(page) ?? 0) < revision)) continue;
+			}
+			if (state.projecting) {
+				state.projecting.retry = true;
+				continue;
+			}
+			if (!canProject) {
+				state.canvasRevisions.clear();
 				state.document = document;
-				overlay.sync(entries);
+				this.updatePaneOverlays(state, entries, wanted);
 				continue;
 			}
-			if ((state.projecting && state.projecting.document === document) ||
-				(state.unsupportedDocument !== undefined && state.unsupportedDocument === document)) continue;
+			if (state.unsupportedDocument !== undefined && state.unsupportedDocument === document) continue;
 			if (view.canRefreshOverlayView?.() === false) {
-				overlay.sync([]);
+				if (!sameDocument) {
+					state.entries = [];
+					overlay.sync([]);
+				}
 				state.unsupportedDocument = document;
+				if (seed && sessions.isDirty(path)) void sessions.flushNow(path).catch(() => {});
 				continue;
 			}
-			const activeProjection: NonNullable<typeof state.projecting> = { document };
-			state.projecting = activeProjection;
-			// A newly opened pane may have already painted persisted marks.
-			overlay.sync([]);
-			const sessions = this.pdfSessions;
+			const attempt: NonNullable<PdfOverlayViewState['projecting']> = { document };
+			state.projecting = attempt;
+			if (!sameDocument) {
+				state.entries = [];
+				overlay.sync([]);
+			}
+			const capture = capturePdfTarget(view.file, view);
 			const current = () => !this.isUnloading && this.pendingHighlightOverlays.get(view.containerEl) === state &&
-				state.projecting === activeProjection && this.isCapturedPdfCurrent(capturePdfTarget(view.file, view));
-			activeProjection.done = sessions.getViewProjection(view.file.path).then(async (projection) => {
+				state.projecting === attempt && this.isCapturedPdfCurrent(capture);
+			attempt.done = sessions.getViewProjection(path, seed).then(async (projection) => {
 				if (!current()) return;
+				if (readDocument() !== document) {
+					attempt.retry = true;
+					return;
+				}
 				if (projection) {
-					const liveDocument = view.getRenderDocumentIdentity?.() ?? view.getPdfJsDocument?.();
-					if (liveDocument !== document || !projection.isDiskCurrent()) return;
-					const result = await view.refreshViewFromMemoryBytes?.(projection.bytes, projection.pages, { isCurrent: () => current() && projection.isDiskCurrent() });
-					if (!current()) return;
-					if (result !== 'refreshed') {
-						if (result === 'unavailable' || result === undefined) state.unsupportedDocument = document;
-						return;
+					if (!projection.isDiskCurrent()) return;
+					const pages = sameDocument
+						? projection.pages.filter((page) => (state.canvasRevisions.get(page) ?? 0) < (projection.canvasRevisions.get(page) ?? 0))
+						: projection.pages;
+					if (pages.length) {
+						const result = await view.refreshViewFromMemoryBytes?.(projection.bytes, pages,
+							{ isCurrent: () => current() && projection.isDiskCurrent() });
+						if (!current()) return;
+						if (result !== 'refreshed') {
+							if (result !== 'superseded') {
+								state.unsupportedDocument = document;
+								if (seed && sessions.isDirty(path)) void sessions.flushNow(path).catch(() => {});
+							}
+							else if (readDocument() !== document) attempt.retry = true;
+							return;
+						}
 					}
 				}
-				state.document = view.getRenderDocumentIdentity?.() ?? view.getPdfJsDocument?.();
-				overlay.sync(sessions.getPendingOverlays(view.file.path));
+				state.canvasRevisions = new Map(projection?.canvasRevisions);
+				state.document = readDocument();
+				this.updatePaneOverlays(state, sessions.getPendingOverlays(path), sessions.getCanvasRevisions(path));
 			}).catch(() => {}).finally(() => {
-				if (state.projecting === activeProjection) state.projecting = undefined;
+				if (state.projecting !== attempt) return;
+				state.projecting = undefined;
+				if (attempt.retry && !this.isUnloading && this.pendingHighlightOverlays.get(view.containerEl) === state) {
+					this.syncPendingHighlightOverlays([view], false);
+				}
 			});
 		}
+	}
+
+	private updatePaneOverlays(
+		state: PdfOverlayViewState,
+		entries: readonly PendingOverlayEntry[],
+		wanted: ReadonlyMap<number, number>,
+	): void {
+		const stalePages = new Set<number>();
+		for (const [page, revision] of wanted) {
+			if ((state.canvasRevisions.get(page) ?? 0) < revision) stalePages.add(page);
+		}
+		state.entries = stalePages.size
+			? [...state.entries.filter((entry) => stalePages.has(entry.pageIndex)),
+				...entries.filter((entry) => !stalePages.has(entry.pageIndex))]
+			: entries;
+		state.overlay.sync(state.entries);
 	}
 
 	private clearPendingOverlaysForPath(path: string): void {

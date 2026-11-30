@@ -1,9 +1,11 @@
-import { PDFArray, PDFName, PDFRef, type PDFDocument } from '@cantoo/pdf-lib';
+import { PDFArray, PDFContext, PDFName, PDFRef, type PDFDocument } from '@cantoo/pdf-lib';
 import {
 	addHighlightsToDoc,
 	addPageNoteToDoc,
 	applyUndoPatchToDoc,
+	withExplicitSnapshotTracking,
 	buildHighlightIndexFromDoc,
+	copyUndoPatch,
 	indexHighlightPageFromDoc,
 	getSessionPageNotes,
 	getStoredQuotesFromDoc,
@@ -85,7 +87,9 @@ export type SessionMutationOp =
 export interface PdfSessionWriteContext {
 	fingerprint: string;
 	pagesToRefresh: number[];
+	canvasRevisions: ReadonlyMap<number, number>;
 	visualBytes?: Uint8Array;
+	getVisualBytes?(): Promise<Uint8Array | undefined>;
 	flushRevision: number;
 	alreadyVisuallyRefreshed: boolean;
 	isRevisionCurrent(): boolean;
@@ -101,9 +105,11 @@ export interface PdfSaveStatusSnapshot {
 }
 
 export interface PdfSessionAdapter<File extends SessionFileLike> {
+	/** Returns a fresh, owned byte snapshot for the manager to retain. */
 	readBinary(file: File): Promise<Uint8Array>;
 	writeBinary(file: File, bytes: Uint8Array, context: PdfSessionWriteContext): Promise<void>;
 	isFileCurrent(file: File, path: string): boolean;
+	writeConflictCopy?(file: File, bytes: Uint8Array): Promise<string>;
 	onExternalConflict(file: File, path: string, reason: string): Promise<void> | void;
 	onFlushError?(file: File, path: string, error: unknown): void;
 	onHistoryChanged?(file: File, path: string): void;
@@ -111,6 +117,7 @@ export interface PdfSessionAdapter<File extends SessionFileLike> {
 	onSessionDropped?(file: File, path: string): void;
 	onDiskVerified?(file: File): void;
 	isOpen?(file: File): boolean;
+	isActive?(file: File): boolean;
 	onVisualSynced?(file: File, path: string, flushRevision: number, refreshedPages: number[]): void;
 }
 
@@ -123,7 +130,7 @@ interface UndoEntry {
 
 interface PdfWorkingSession<File extends SessionFileLike> {
 	file: File;
-	readonly path: string;
+	path: string;
 	baseBytes: Uint8Array;
 	baseFingerprint: string;
 	basePrevStartXRef: number;
@@ -146,7 +153,6 @@ interface PdfWorkingSession<File extends SessionFileLike> {
 	indexedPages: Set<number>;
 	pageNotes: Map<number, ReturnType<typeof getSessionPageNotes>>;
 	overlayPages: Set<number>;
-	dirtyPages: Set<number>;
 	pendingAddedRefs: Map<string, PendingOverlayEntry>;
 	cachedSerialized: { revision: number; bytes: Uint8Array; fingerprint?: string } | null;
 	highlightIndex: HighlightIndex;
@@ -157,13 +163,28 @@ interface PdfWorkingSession<File extends SessionFileLike> {
 	debounceTimer: ReturnType<typeof setTimeout> | null;
 	maxWaitTimer: ReturnType<typeof setTimeout> | null;
 	inMemoryQueue: Promise<void>;
+	inMemoryJobs: number;
 	flushQueue: Promise<void>;
 	isFlushing: boolean;
+	removed: boolean;
+	conflictError?: PdfSaveConflictError;
 	lastFlushError: string | null;
 	lastOwnWriteCompletedAt: number;
 	lastUsed: number;
 	disposed: boolean;
 }
+
+type SuspendedSession<File extends SessionFileLike> = Pick<PdfWorkingSession<File>,
+	'file' | 'path' | 'lastDiskFingerprint' | 'openedStat' | 'revision' | 'sessionFingerprint' |
+	'pendingAddedRefs' | 'overlayPages' | 'standaloneRefs' | 'pageNotes' | 'undoStack' | 'undoCursor' | 'canvasDirtyRevision' |
+	'externalModifyEpoch' | 'externalVerifyInFlight'
+>;
+const EMPTY_CANVAS_REVISIONS: ReadonlyMap<number, number> = new Map();
+
+export class PdfSaveConflictError extends Error {}
+export class PdfDiskChangedBeforeWriteError extends Error {}
+class PdfPrewarmCancelled extends Error {}
+class PdfSessionMoved extends Error {}
 
 function refKeyOf(ref: PDFRef): string {
 	return `${ref.objectNumber}:${ref.generationNumber}`;
@@ -187,6 +208,7 @@ async function syntheticRevisionFingerprint(baseFingerprint: string, revision: n
  * incremental delta serialization, and debounced background disk flushes. */
 export class PdfSessionManager<File extends SessionFileLike> {
 	private readonly sessions = new Map<string, PdfWorkingSession<File>>();
+	private readonly suspended = new Map<string, SuspendedSession<File>>();
 	private readonly pendingMutations = new Set<Promise<unknown>>();
 	private readonly opening = new Map<string, Promise<PdfWorkingSession<File>>>();
 	private readonly adapter: PdfSessionAdapter<File>;
@@ -195,6 +217,7 @@ export class PdfSessionManager<File extends SessionFileLike> {
 	private readonly maxOpenSessions: number;
 	private readonly maxCleanBaseBytes: number;
 	private useCounter = 0;
+	private disposed = false;
 
 	constructor(
 		adapter: PdfSessionAdapter<File>,
@@ -213,6 +236,11 @@ export class PdfSessionManager<File extends SessionFileLike> {
 	}
 
 	hasSession(path: string): boolean {
+		const key = normalizeVaultRelativePath(path);
+		return this.sessions.has(key) || this.suspended.has(key);
+	}
+
+	hasLoadedSession(path: string): boolean {
 		return this.sessions.has(normalizeVaultRelativePath(path));
 	}
 
@@ -229,8 +257,9 @@ export class PdfSessionManager<File extends SessionFileLike> {
 	}
 
 	getPendingOverlays(path: string): PendingOverlayEntry[] {
-		const session = this.sessions.get(normalizeVaultRelativePath(path));
-		if (!session || session.disposed) return [];
+		const key = normalizeVaultRelativePath(path);
+		const session = this.sessions.get(key) ?? this.suspended.get(key);
+		if (!session) return [];
 		return [...session.pendingAddedRefs.values()].sort(
 			(a, b) => a.pageIndex - b.pageIndex || a.revision - b.revision,
 		);
@@ -238,8 +267,8 @@ export class PdfSessionManager<File extends SessionFileLike> {
 
 	historyStatus(file: File, path: string): { canUndo: boolean; canRedo: boolean } {
 		const key = normalizeVaultRelativePath(path);
-		const session = this.sessions.get(key);
-		if (!session || session.disposed || session.file !== file) {
+		const session = this.sessions.get(key) ?? this.suspended.get(key);
+		if (!session || session.file !== file) {
 			return { canUndo: false, canRedo: false };
 		}
 		return {
@@ -280,10 +309,14 @@ export class PdfSessionManager<File extends SessionFileLike> {
 		});
 	}
 
-	async warmSession(file: File): Promise<void> {
-		const key = normalizeVaultRelativePath(file.path);
-		if (this.sessions.has(key) || this.opening.has(key)) return;
-		await this.ensureSession(file);
+	async warmSession(file: File, canStart?: () => boolean): Promise<boolean> {
+		try {
+			await this.ensureSession(file, canStart);
+			return true;
+		} catch (error) {
+			if (!(error instanceof PdfPrewarmCancelled)) throw error;
+			return false;
+		}
 	}
 
 	/** Records that the UI successfully painted pages up through revision and
@@ -291,8 +324,7 @@ export class PdfSessionManager<File extends SessionFileLike> {
 	confirmVisualRefresh(path: string, pageIndexes: readonly number[], revision: number): PendingOverlayEntry[] {
 		const key = normalizeVaultRelativePath(path);
 		const session = this.sessions.get(key);
-		if (!session || session.disposed) return [];
-		this.markPagesVisuallyRefreshed(session, pageIndexes, revision);
+		if (session && !session.disposed) this.markPagesVisuallyRefreshed(session, pageIndexes, revision);
 		return this.getPendingOverlays(key);
 	}
 
@@ -322,18 +354,28 @@ export class PdfSessionManager<File extends SessionFileLike> {
 	}
 
 	getPageNotes(path: string, pageIndex: number): ReturnType<typeof getSessionPageNotes> | undefined {
-		return this.sessions.get(path)?.pageNotes.get(pageIndex);
+		return (this.sessions.get(path) ?? this.suspended.get(path))?.pageNotes.get(pageIndex);
 	}
 
 	hasViewProjection(path: string): boolean {
 		const session = this.sessions.get(path);
-		return Boolean(session && (session.flushedRevision > 0 || session.ownWriteStat) && (session.overlayPages.size || session.standaloneRefs.size));
+		const state = session ?? this.suspended.get(path);
+		return Boolean(state?.canvasDirtyRevision.size || state && (!session || session.flushedRevision > 0 || session.ownWriteStat) &&
+			(state.overlayPages.size || state.standaloneRefs.size));
+	}
+
+	getCanvasRevisions(path: string): ReadonlyMap<number, number> {
+		return (this.sessions.get(path) ?? this.suspended.get(path))?.canvasDirtyRevision ?? EMPTY_CANVAS_REVISIONS;
 	}
 
 	/** A newly opened pane can have loaded our persisted overlays into its canvas. */
-	async getViewProjection(path: string): Promise<{ bytes: Uint8Array; pages: number[]; isDiskCurrent(): boolean } | null> {
-		const session = this.sessions.get(path);
-		if (!session || session.flushedRevision === 0 && !session.ownWriteStat) return null;
+	async getViewProjection(path: string, seed?: { revision: number; bytes: Uint8Array }): Promise<{
+		bytes: Uint8Array; pages: number[]; canvasRevisions: ReadonlyMap<number, number>; isDiskCurrent(): boolean;
+	} | null> {
+		if (!this.hasViewProjection(path)) return null;
+		const suspended = this.suspended.get(path);
+		const session = this.sessions.get(path) ?? (suspended && await this.ensureSession(suspended.file));
+		if (!session) return null;
 		return this.enqueueInMemory(session, async () => {
 			if (session.disposed) return null;
 			const epoch = session.externalModifyEpoch;
@@ -346,11 +388,16 @@ export class PdfSessionManager<File extends SessionFileLike> {
 			};
 			if (!isDiskCurrent()) throw new Error('The view projection is waiting for disk verification.');
 			// Include removed session refs too: a pane may have opened on the previous disk revision.
-			const pages = new Set([...session.overlayPages, ...session.standaloneRefs.values()]);
-			for (const [page, revision] of session.canvasDirtyRevision) {
-				if (revision > session.flushedRevision) pages.add(page);
+			const pages = new Set<number>();
+			if (session.flushedRevision > 0 || session.ownWriteStat) {
+				for (const page of session.overlayPages) pages.add(page);
+				for (const page of session.standaloneRefs.values()) pages.add(page);
 			}
-			return pages.size ? { bytes: await this.serializeView(session), pages: [...pages], isDiskCurrent } : null;
+			const canvasRevisions = new Map(session.canvasDirtyRevision);
+			for (const page of canvasRevisions.keys()) pages.add(page);
+			if (!pages.size) return null;
+			const bytes = seed?.revision === session.revision ? seed.bytes : await this.serializeView(session);
+			return { bytes, pages: [...pages], canvasRevisions, isDiskCurrent };
 		});
 	}
 
@@ -367,14 +414,14 @@ export class PdfSessionManager<File extends SessionFileLike> {
 	}
 
 	private async applyMutation(file: File, op: SessionMutationOp): Promise<SessionMutationResult> {
-		const key = normalizeVaultRelativePath(file.path);
 		let session = await this.ensureSession(file);
 		if (this.isCleanSessionStale(session, file)) {
-			this.dropSession(key);
+			this.dropSession(session.path);
 			session = await this.ensureSession(file);
 		}
 		return this.enqueueInMemory(session, async () => {
-			if (session.disposed || !this.adapter.isFileCurrent(file, key)) {
+			const key = session.path;
+			if (session.disposed || session.removed || !this.adapter.isFileCurrent(file, key)) {
 				throw new Error(`PDF is no longer at "${key}". Select it again before changing highlights.`);
 			}
 			session.lastUsed = ++this.useCounter;
@@ -564,7 +611,8 @@ export class PdfSessionManager<File extends SessionFileLike> {
 
 	private async applyHistory(file: File, direction: 'undo' | 'redo'): Promise<SessionUndoResult> {
 		const key = normalizeVaultRelativePath(file.path);
-		const session = this.sessions.get(key);
+		const suspended = this.suspended.get(key);
+		const session = this.sessions.get(key) ?? (suspended?.file === file ? await this.ensureSession(file) : undefined);
 		if (!session || session.disposed || session.file !== file) {
 			return {
 				status: 'empty',
@@ -576,8 +624,8 @@ export class PdfSessionManager<File extends SessionFileLike> {
 			};
 		}
 		return this.enqueueInMemory(session, async () => {
-			if (session.disposed || !this.adapter.isFileCurrent(file, key)) {
-				throw new Error(`PDF is no longer at "${key}".`);
+			if (session.disposed || session.removed || !this.adapter.isFileCurrent(file, session.path)) {
+				throw new Error(`PDF is no longer at "${session.path}".`);
 			}
 			const stepIndex = direction === 'undo' ? session.undoCursor - 1 : session.undoCursor;
 			if (stepIndex < 0 || stepIndex >= session.undoStack.length) {
@@ -647,9 +695,9 @@ export class PdfSessionManager<File extends SessionFileLike> {
 		await Promise.allSettled(dirtyPaths.map((path) => this.flushNow(path)));
 	}
 
-	/** Evict closed clean sessions that exceed the session count or clean-bytes budget. */
+	/** Trim clean models above the budget after the active tab changes or a tab closes. */
 	trimCleanSessions(): void {
-		this.evictCleanSessionsIfNeeded('', 0);
+		this.evictCleanSessionsIfNeeded();
 	}
 
 	/** Flush dirty sessions that are no longer open in any PDF view (e.g. tab closed). */
@@ -658,7 +706,7 @@ export class PdfSessionManager<File extends SessionFileLike> {
 			.filter((session) => !session.disposed && session.revision > session.flushedRevision && !openPaths.has(session.path))
 			.map((session) => session.path);
 		await Promise.allSettled(closedDirty.map((path) => this.flushNow(path)));
-		this.evictCleanSessionsIfNeeded('', 0);
+		this.trimCleanSessions();
 	}
 
 	/** Notifies the session manager of an Obsidian vault 'modify' event. Clean
@@ -667,12 +715,16 @@ export class PdfSessionManager<File extends SessionFileLike> {
 	onExternalModify(path: string, currentStatSize?: number): boolean {
 		const key = normalizeVaultRelativePath(path);
 		const session = this.sessions.get(key);
+		const suspended = this.suspended.get(key);
+		if (!session && suspended) {
+			suspended.externalModifyEpoch++;
+			void this.verifySuspendedSession(suspended);
+			return false;
+		}
 		if (!session || session.disposed) return false;
 		const mtime = session.file.stat.mtime;
 		const size = currentStatSize ?? session.file.stat.size;
 		if (session.ownWriteStat?.mtime === mtime && session.ownWriteStat.size === size) return false;
-		if (!session.diskCheckRequired && mtime === session.openedStat.mtime && size === session.openedStat.size &&
-			session.lastOwnWriteCompletedAt > -Infinity) return false;
 		session.externalModifyEpoch++;
 		session.diskCheckRequired = true;
 		if (session.isFlushing) return false;
@@ -698,6 +750,27 @@ export class PdfSessionManager<File extends SessionFileLike> {
 		return false;
 	}
 
+	private async verifySuspendedSession(session: SuspendedSession<File>): Promise<void> {
+		const { file } = session;
+		if (session.externalVerifyInFlight) return;
+		session.externalVerifyInFlight = true;
+		try {
+			while (this.suspended.get(session.path) === session) {
+				const path = session.path;
+				const { size, mtime } = file.stat;
+				const epoch = session.externalModifyEpoch;
+				const bytes = await this.adapter.readBinary(file);
+				const fingerprint = await fingerprintPdfBytes(bytes);
+				if (this.suspended.get(session.path) !== session) return;
+				if (session.path !== path || file.stat.size !== size || file.stat.mtime !== mtime || session.externalModifyEpoch !== epoch) continue;
+				if (fingerprint === session.lastDiskFingerprint) session.openedStat = { size, mtime };
+				else this.dropSession(path);
+				return;
+			}
+		} catch { /* Retain the visual state until the file can be verified again. */ }
+		finally { session.externalVerifyInFlight = false; }
+	}
+
 	private async verifyCleanSessionAgainstDisk(session: PdfWorkingSession<File>): Promise<void> {
 		if (session.externalVerifyInFlight || session.disposed || session.isFlushing ||
 			session.revision > session.flushedRevision) return;
@@ -709,10 +782,17 @@ export class PdfSessionManager<File extends SessionFileLike> {
 					return;
 				}
 				const epoch = session.externalModifyEpoch;
+				const path = session.path;
 				const { mtime, size } = session.file.stat;
-				const diskBytes = await this.adapter.readBinary(session.file);
-				const matches = diskBytes.byteLength === session.lastDiskByteLength &&
-					await fingerprintPdfBytes(diskBytes) === session.lastDiskFingerprint;
+				let matches: boolean;
+				try {
+					const diskBytes = await this.adapter.readBinary(session.file);
+					matches = diskBytes.byteLength === session.lastDiskByteLength &&
+						await fingerprintPdfBytes(diskBytes) === session.lastDiskFingerprint;
+				} catch {
+					if (session.path !== path || session.externalModifyEpoch !== epoch) continue;
+					return; // A temporary read failure is not evidence that the PDF changed.
+				}
 				if (session.disposed || session.isFlushing || session.revision > session.flushedRevision) return;
 				if (session.externalModifyEpoch !== epoch || session.file.stat.mtime !== mtime || session.file.stat.size !== size) continue;
 				if (matches) {
@@ -721,10 +801,6 @@ export class PdfSessionManager<File extends SessionFileLike> {
 					this.adapter.onDiskVerified?.(session.file);
 				} else this.dropSession(session.path);
 				return;
-			}
-		} catch {
-			if (!session.disposed && !session.isFlushing && session.revision <= session.flushedRevision) {
-				this.dropSession(session.path);
 			}
 		} finally {
 			session.externalVerifyInFlight = false;
@@ -737,39 +813,104 @@ export class PdfSessionManager<File extends SessionFileLike> {
 		}
 	}
 
-	onFileRemovedOrRenamed(path: string): void {
-		const key = normalizeVaultRelativePath(path);
-		this.dropSession(key);
+	onFileRemoved(path: string): void {
+		const prefix = normalizeVaultRelativePath(path);
+		for (const key of new Set([...this.sessions.keys(), ...this.suspended.keys()])) {
+			if (key !== prefix && !key.startsWith(prefix + '/')) continue;
+			const session = this.sessions.get(key);
+			if (session && this.isDirty(key)) {
+				session.removed = true;
+				void this.flushNow(key).catch(() => {});
+			} else this.dropSession(key);
+		}
+	}
+
+	onPathRenamed(oldPath: string): void {
+		const prefix = normalizeVaultRelativePath(oldPath);
+		for (const sessions of [this.sessions, this.suspended] as const) {
+			for (const [path, session] of [...sessions]) {
+				if (path !== prefix && !path.startsWith(prefix + '/')) continue;
+				const next = normalizeVaultRelativePath(session.file.path);
+				if (path === next || !this.adapter.isFileCurrent(session.file, next)) continue;
+				if (this.hasSession(next)) {
+					// A simultaneously replaced destination has its own edits.
+					// Recover the source independently rather than replacing it.
+					if (this.isDirty(path)) void this.flushNow(path).catch(() => {});
+					else this.dropSession(path);
+					continue;
+				}
+				this.moveSession(sessions, path, next);
+				session.externalModifyEpoch++;
+				if ('pdfDoc' in session) {
+					session.diskCheckRequired = true;
+					if (session.revision > session.flushedRevision) void this.flushNow(next).catch(() => {});
+					else void this.verifyCleanSessionAgainstDisk(session);
+				} else void this.verifySuspendedSession(session);
+			}
+		}
+	}
+
+	private moveSession<S extends { path: string }>(sessions: Map<string, S>, path: string, next: string): void {
+		const session = sessions.get(path);
+		if (!session) return;
+		sessions.delete(path);
+		session.path = next;
+		sessions.set(next, session);
 	}
 
 	disposeAll(): void {
+		this.disposed = true;
 		for (const key of [...this.sessions.keys()]) this.dropSession(key);
+		for (const key of [...this.suspended.keys()]) this.dropSession(key);
 		this.opening.clear();
 	}
 
-	private async ensureSession(file: File): Promise<PdfWorkingSession<File>> {
+	private async ensureSession(file: File, canStart?: () => boolean): Promise<PdfWorkingSession<File>> {
+		if (this.disposed) throw new Error('The PDF editing session is closed.');
 		const key = normalizeVaultRelativePath(file.path);
 		const existing = this.sessions.get(key);
 		if (existing && !existing.disposed && existing.file === file) {
 			return existing;
 		}
+		if (existing && this.isDirty(key)) {
+			existing.removed = true;
+			try { await this.flushNow(key); }
+			catch (error) { if (!(error instanceof PdfSaveConflictError)) throw error; }
+			return this.ensureSession(file, canStart);
+		}
 		if (existing) this.dropSession(key);
 
 		const pending = this.opening.get(key);
-		if (pending) return pending;
+		if (pending) {
+			try { return await pending; }
+			catch (error) {
+				if (!(error instanceof PdfSessionMoved) && (!(error instanceof PdfPrewarmCancelled) || canStart)) throw error;
+				if (this.opening.get(key) === pending) this.opening.delete(key);
+				return this.ensureSession(file);
+			}
+		}
 
 		const loadPromise = (async () => {
-			if (!this.adapter.isFileCurrent(file, key)) {
-				throw new Error(`PDF is no longer at "${key}".`);
-			}
-			const openedStat = { ...file.stat };
-			const raw = await this.adapter.readBinary(file);
-			const baseBytes = raw instanceof Uint8Array ? new Uint8Array(raw) : new Uint8Array(raw);
-			const baseFingerprint = await fingerprintPdfBytes(baseBytes);
-			if (!this.adapter.isFileCurrent(file, key)) {
+			const assertCurrentPath = () => {
+				if (!this.disposed && this.adapter.isFileCurrent(file, key)) return;
+				const current = normalizeVaultRelativePath(file.path);
+				if (!this.disposed && current !== key && this.adapter.isFileCurrent(file, current)) throw new PdfSessionMoved();
 				throw new Error(`PDF changed while loading "${key}".`);
-			}
+			};
+			assertCurrentPath();
+			const openedStat = { ...file.stat };
+			const baseBytes = await this.adapter.readBinary(file);
+			if (canStart && !canStart()) throw new PdfPrewarmCancelled();
+			const baseFingerprint = await fingerprintPdfBytes(baseBytes);
+			assertCurrentPath();
+			if (canStart && !canStart()) throw new PdfPrewarmCancelled();
+			this.evictCleanSessionsIfNeeded({ path: key, bytes: baseBytes.byteLength });
 			const loaded = await loadPdfDocForSession(baseBytes);
+			assertCurrentPath();
+			if (canStart && !canStart()) throw new PdfPrewarmCancelled();
+			const suspended = this.suspended.get(key);
+			const resume = suspended?.file === file && suspended.lastDiskFingerprint === baseFingerprint ? suspended : undefined;
+			if (suspended && !resume) this.dropSession(key);
 			const highlightIndex: HighlightIndex = new Map();
 			const session: PdfWorkingSession<File> = {
 				file,
@@ -787,33 +928,40 @@ export class PdfSessionManager<File extends SessionFileLike> {
 				pdfDoc: loaded.pdfDoc,
 				baseSnapshot: loaded.baseSnapshot,
 				incrementalMode: loaded.incrementalMode,
-				revision: 0,
-				flushedRevision: 0,
+				revision: resume?.revision ?? 0,
+				flushedRevision: resume?.revision ?? 0,
 				pageVisualRevision: new Map(),
-				canvasDirtyRevision: new Map(),
-				standaloneRefs: new Map(),
+				canvasDirtyRevision: resume?.canvasDirtyRevision ?? new Map<number, number>(),
+				standaloneRefs: resume?.standaloneRefs ?? new Map<string, number>(),
 				indexedPages: new Set(),
-				pageNotes: new Map(),
-				overlayPages: new Set(),
-				dirtyPages: new Set(),
-				pendingAddedRefs: new Map(),
+				pageNotes: resume?.pageNotes ?? new Map<number, ReturnType<typeof getSessionPageNotes>>(),
+				overlayPages: resume?.overlayPages ?? new Set(),
+				pendingAddedRefs: resume?.pendingAddedRefs ?? new Map<string, PendingOverlayEntry>(),
 				cachedSerialized: null,
 				highlightIndex,
-				sessionFingerprint: baseFingerprint,
+				sessionFingerprint: resume?.sessionFingerprint ?? baseFingerprint,
 				acceptedCleanFingerprints: new Set([baseFingerprint]),
-				undoStack: [],
-				undoCursor: 0,
+				undoStack: resume ? withExplicitSnapshotTracking(loaded.pdfDoc, null, () => ({
+					result: resume.undoStack.map((entry) => ({
+						...entry, patches: entry.patches.map((patch) => copyUndoPatch(patch, loaded.pdfDoc.context)),
+					})),
+					dirtyRefs: [],
+				})) : [],
+				undoCursor: resume?.undoCursor ?? 0,
 				debounceTimer: null,
 				maxWaitTimer: null,
 				inMemoryQueue: Promise.resolve(),
+				inMemoryJobs: 0,
 				flushQueue: Promise.resolve(),
 				isFlushing: false,
+				removed: false,
 				lastFlushError: null,
 				lastOwnWriteCompletedAt: -Infinity,
 				lastUsed: ++this.useCounter,
 				disposed: false,
 			};
-			this.evictCleanSessionsIfNeeded(key, baseBytes.byteLength);
+			this.suspended.delete(key);
+			this.evictCleanSessionsIfNeeded({ path: key, bytes: baseBytes.byteLength });
 			this.sessions.set(key, session);
 			return session;
 		})();
@@ -821,6 +969,10 @@ export class PdfSessionManager<File extends SessionFileLike> {
 		this.opening.set(key, loadPromise);
 		try {
 			return await loadPromise;
+		} catch (error) {
+			if (!(error instanceof PdfSessionMoved)) throw error;
+			if (this.opening.get(key) === loadPromise) this.opening.delete(key);
+			return this.ensureSession(file, canStart);
 		} finally {
 			if (this.opening.get(key) === loadPromise) this.opening.delete(key);
 		}
@@ -955,7 +1107,6 @@ export class PdfSessionManager<File extends SessionFileLike> {
 		session.revision = nextRevision;
 		session.lastUsed = ++this.useCounter;
 		for (const pageIndex of changedPageIndexes) {
-			session.dirtyPages.add(pageIndex);
 			session.indexedPages.add(pageIndex);
 			if (visualMode === 'memory-canvas-refresh') session.canvasDirtyRevision.set(pageIndex, nextRevision);
 		}
@@ -1010,22 +1161,29 @@ export class PdfSessionManager<File extends SessionFileLike> {
 		const annotsKey = PDFName.of('Annots');
 		const restore: (() => void)[] = [];
 		try {
-			for (const [pageIndex, refs] of excluded) {
-				const page = session.pdfDoc.getPage(pageIndex);
-				const original = page.node.get(annotsKey);
-				const annots = page.node.lookupMaybe(annotsKey, PDFArray);
-				if (!original || !annots) continue;
-				const filtered = PDFArray.withContext(session.pdfDoc.context);
-				for (const ref of annots.asArray()) {
-					if (!(ref instanceof PDFRef) || !refs.has(refKeyOf(ref))) filtered.push(ref);
+			withExplicitSnapshotTracking(session.pdfDoc, session.baseSnapshot, () => {
+				const dirtyRefs: PDFRef[] = [];
+				for (const [pageIndex, refs] of excluded) {
+					const page = session.pdfDoc.getPage(pageIndex);
+					const original = page.node.get(annotsKey);
+					const annots = page.node.lookupMaybe(annotsKey, PDFArray);
+					if (!original || !annots) continue;
+					const unchanged = annots.asArray();
+					const filtered = unchanged.filter((ref) => !(ref instanceof PDFRef) || !refs.has(refKeyOf(ref)));
+					if (unchanged.length === filtered.length) continue;
+					page.node.set(annotsKey, session.pdfDoc.context.obj(filtered));
+					restore.push(() => page.node.set(annotsKey, original));
+					dirtyRefs.push(page.ref);
 				}
-				page.node.set(annotsKey, filtered);
-				restore.push(() => page.node.set(annotsKey, original));
-			}
+				return { result: undefined, dirtyRefs };
+			});
 			return await serializeSessionBytes(session.pdfDoc, session.baseBytes, session.baseSnapshot,
 				session.incrementalMode, session.basePrevStartXRef);
 		} finally {
-			for (const putBack of restore) putBack();
+			withExplicitSnapshotTracking(session.pdfDoc, null, () => {
+				for (const putBack of restore) putBack();
+				return { result: undefined, dirtyRefs: [] };
+			});
 		}
 	}
 
@@ -1080,16 +1238,12 @@ export class PdfSessionManager<File extends SessionFileLike> {
 	}
 
 	private async performFlush(session: PdfWorkingSession<File>): Promise<void> {
+		if (session.conflictError) throw session.conflictError;
 		if (session.disposed || session.revision <= session.flushedRevision) return;
-		if (!this.adapter.isFileCurrent(session.file, session.path)) {
-			const reason = `PDF is no longer at "${session.path}".`;
-			this.dropSession(session.path);
-			await this.adapter.onExternalConflict(session.file, session.path, reason);
-			return;
-		}
 
 		session.isFlushing = true;
 		session.lastFlushError = null;
+		let writePath = session.path;
 		this.adapter.onSaveStatusChanged?.(session.file, session.path);
 		try {
 			// Snapshot + serialize under the fast in-memory queue, then release it
@@ -1114,63 +1268,63 @@ export class PdfSessionManager<File extends SessionFileLike> {
 					fingerprint = await fingerprintPdfBytes(bytes);
 					session.cachedSerialized = { revision: flushRevision, bytes, fingerprint };
 				}
-				const dirtySnapshot = [...session.dirtyPages].sort((a, b) => a - b);
-				const pagesToRefresh = dirtySnapshot.filter((pageIndex) =>
-					(session.pageVisualRevision.get(pageIndex) ?? 0) < (session.canvasDirtyRevision.get(pageIndex) ?? 0));
-				let visualBytes: Uint8Array | undefined;
-				if (pagesToRefresh.length) {
-					try { visualBytes = await this.serializeView(session); }
-					catch { /* Persist the canonical bytes even if the viewer projection failed. */ }
-				}
+				const canvasRevisions = new Map(session.canvasDirtyRevision);
+				const pagesToRefresh = [...canvasRevisions].filter(([page, revision]) =>
+					(session.pageVisualRevision.get(page) ?? 0) < revision).map(([page]) => page);
 				return {
 					flushRevision,
 					bytes,
 					fingerprint,
 					pagesToRefresh,
-					visualBytes,
+					canvasRevisions,
 					alreadyVisuallyRefreshed: pagesToRefresh.length === 0,
 				};
 			});
 
 			if (!snapshot || session.disposed) return;
 
-			// Only reject stable, different bytes. A delayed iCloud metadata echo
-			// can invalidate a check in flight without changing the PDF itself.
-			let diskMatches: boolean;
-			let epoch: number;
-			let mtime: number;
-			let size: number;
-			do {
-				({ mtime, size } = session.file.stat);
-				epoch = session.externalModifyEpoch;
-				diskMatches = !session.diskCheckRequired && Number.isFinite(mtime) &&
-					mtime === session.openedStat.mtime && size === session.lastDiskByteLength && size === session.openedStat.size;
-				if (!diskMatches) {
-					const diskBytes = await this.adapter.readBinary(session.file);
-					diskMatches = diskBytes.byteLength === session.lastDiskByteLength &&
-						await fingerprintPdfBytes(diskBytes) === session.lastDiskFingerprint;
-				}
-				if (session.disposed || !this.adapter.isFileCurrent(session.file, session.path)) return;
-			} while (session.externalModifyEpoch !== epoch || session.file.stat.mtime !== mtime || session.file.stat.size !== size);
-
-			if (!diskMatches) {
-				const reason = `PDF changed externally on disk ("${session.path}"). Reloading the disk version to avoid overwriting external edits.`;
-				this.dropSession(session.path);
-				await this.adapter.onExternalConflict(session.file, session.path, reason);
-				return;
-			}
-
-			await this.adapter.writeBinary(session.file, snapshot.bytes, {
-				fingerprint: snapshot.fingerprint,
-				pagesToRefresh: snapshot.pagesToRefresh,
-				visualBytes: snapshot.visualBytes,
-				flushRevision: snapshot.flushRevision,
-				alreadyVisuallyRefreshed: snapshot.alreadyVisuallyRefreshed,
-				isRevisionCurrent: () => !session.disposed && session.revision === snapshot.flushRevision,
-				isDiskStatCurrent: () => !session.disposed && session.externalModifyEpoch === epoch &&
-					session.file.stat.mtime === mtime && session.file.stat.size === size,
-				markOwnWriteStarted: (writeMtime) => { session.ownWriteStat = { mtime: writeMtime, size: snapshot.bytes.byteLength }; },
+			let visualBytes: Promise<Uint8Array | undefined> | undefined;
+			const getVisualBytes = () => visualBytes ??= this.enqueueInMemory(session, async () => {
+				if (session.disposed || session.revision !== snapshot.flushRevision) return undefined;
+				return session.pendingAddedRefs.size || session.standaloneRefs.size
+					? this.serializeView(session) : snapshot.bytes;
 			});
+			let writtenEpoch: number;
+			for (;;) {
+				const disk = await this.verifyDiskBeforeSave(session);
+				if (!disk) return;
+				writePath = disk.path;
+				try {
+					await this.adapter.writeBinary(session.file, snapshot.bytes, {
+						fingerprint: snapshot.fingerprint,
+						pagesToRefresh: snapshot.pagesToRefresh,
+						canvasRevisions: snapshot.canvasRevisions,
+						getVisualBytes,
+						flushRevision: snapshot.flushRevision,
+						alreadyVisuallyRefreshed: snapshot.alreadyVisuallyRefreshed,
+						isRevisionCurrent: () => !session.disposed && session.revision === snapshot.flushRevision,
+						isDiskStatCurrent: () => !session.disposed && !session.removed && session.path === disk.path &&
+							this.adapter.isFileCurrent(session.file, disk.path) && session.externalModifyEpoch === disk.epoch &&
+							session.file.stat.mtime === disk.mtime && session.file.stat.size === disk.size,
+						markOwnWriteStarted: (mtime) => { session.ownWriteStat = { mtime, size: snapshot.bytes.byteLength }; },
+					});
+					writtenEpoch = disk.epoch;
+					break;
+				} catch (error) {
+					if (!(error instanceof PdfDiskChangedBeforeWriteError)) throw error;
+				}
+			}
+			if (session.disposed) return;
+			let savedStat = session.ownWriteStat ?? { mtime: session.file.stat.mtime, size: snapshot.bytes.byteLength };
+			if (session.removed || session.path !== writePath || session.externalModifyEpoch !== writtenEpoch ||
+				session.file.stat.mtime !== savedStat.mtime || session.file.stat.size !== savedStat.size) {
+				const checked = await this.verifyDiskBeforeSave(session, {
+					size: snapshot.bytes.byteLength, fingerprint: snapshot.fingerprint,
+				});
+				if (!checked) return;
+				savedStat = checked;
+				writtenEpoch = checked.epoch;
+			}
 
 			const completedAt = Date.now();
 			session.lastOwnWriteCompletedAt = completedAt;
@@ -1178,8 +1332,8 @@ export class PdfSessionManager<File extends SessionFileLike> {
 			session.lastDiskByteLength = snapshot.bytes.byteLength;
 			this.pruneRecentOwnWriteSizes(session, completedAt);
 			session.recentOwnWriteByteLengths.set(snapshot.bytes.byteLength, completedAt);
-			session.openedStat = session.ownWriteStat ?? { mtime: session.file.stat.mtime, size: snapshot.bytes.byteLength };
-			session.diskCheckRequired = session.externalModifyEpoch !== epoch ||
+			session.openedStat = savedStat;
+			session.diskCheckRequired = session.externalModifyEpoch !== writtenEpoch ||
 				session.file.stat.mtime !== session.openedStat.mtime || session.file.stat.size !== session.openedStat.size;
 			session.flushedRevision = Math.max(session.flushedRevision, snapshot.flushRevision);
 			session.acceptedCleanFingerprints.add(snapshot.fingerprint);
@@ -1189,7 +1343,6 @@ export class PdfSessionManager<File extends SessionFileLike> {
 
 			if (!session.disposed && session.revision === snapshot.flushRevision) {
 				this.markPagesVisuallyRefreshed(session, snapshot.pagesToRefresh, snapshot.flushRevision);
-				session.dirtyPages.clear();
 				this.adapter.onVisualSynced?.(session.file, session.path, snapshot.flushRevision, snapshot.pagesToRefresh);
 			}
 
@@ -1198,9 +1351,12 @@ export class PdfSessionManager<File extends SessionFileLike> {
 
 			if (!session.disposed && session.revision > session.flushedRevision) {
 				this.scheduleFlush(session);
+			} else {
+				this.trimCleanSessions();
 			}
 		} catch (error) {
 			session.isFlushing = false;
+			if (error instanceof PdfSaveConflictError) throw error;
 			session.lastFlushError = error instanceof Error ? error.message : String(error);
 			if (!session.disposed) this.adapter.onSaveStatusChanged?.(session.file, session.path);
 			this.adapter.onFlushError?.(session.file, session.path, error);
@@ -1211,42 +1367,135 @@ export class PdfSessionManager<File extends SessionFileLike> {
 		}
 	}
 
+	/** Compare stable bytes before writing. Delayed iCloud events can change the
+	 * metadata without changing the PDF, so retry an invalidated read. */
+	private async verifyDiskBeforeSave(
+		session: PdfWorkingSession<File>,
+		written?: { size: number; fingerprint: string },
+	): Promise<{
+		path: string; epoch: number; mtime: number; size: number;
+	} | null> {
+		while (!session.disposed) {
+			const { path, file, externalModifyEpoch: epoch } = session;
+			if (session.removed || !this.adapter.isFileCurrent(file, path)) {
+				await this.recoverConflict(session, `The PDF moved or was replaced ("${path}").`);
+			}
+			const { mtime, size } = file.stat;
+			let matches = !written && !session.diskCheckRequired && Number.isFinite(mtime) &&
+				mtime === session.openedStat.mtime && size === session.lastDiskByteLength && size === session.openedStat.size;
+			if (!matches) {
+				try {
+					const bytes = await this.adapter.readBinary(file);
+					matches = bytes.byteLength === (written?.size ?? session.lastDiskByteLength) &&
+						await fingerprintPdfBytes(bytes) === (written?.fingerprint ?? session.lastDiskFingerprint);
+				} catch (error) {
+					if (session.removed || session.path !== path || session.externalModifyEpoch !== epoch ||
+						!this.adapter.isFileCurrent(file, path)) continue;
+					throw error;
+				}
+			}
+			if (session.disposed) return null;
+			if (session.removed || session.path !== path || session.externalModifyEpoch !== epoch ||
+				file.stat.mtime !== mtime || file.stat.size !== size || !this.adapter.isFileCurrent(file, path)) continue;
+			if (!matches) await this.recoverConflict(session, `The PDF changed on disk ("${path}").`);
+			return { path, epoch, mtime, size };
+		}
+		return null;
+	}
+
+	private recoverConflict(session: PdfWorkingSession<File>, reason: string): Promise<never> {
+		return this.enqueueInMemory(session, async () => {
+			if (!session.disposed && this.adapter.writeConflictCopy) {
+				let recovery: string;
+				try {
+					const bytes = session.cachedSerialized?.revision === session.revision ? session.cachedSerialized.bytes :
+						await serializeSessionBytes(session.pdfDoc, session.baseBytes, session.baseSnapshot,
+							session.incrementalMode, session.basePrevStartXRef);
+					recovery = await this.adapter.writeConflictCopy(session.file, bytes);
+				} catch (error) {
+					throw new Error(`${reason} The recovery copy could not be saved. Local edits are still queued. ${String(error)}`);
+				}
+				const message = `${reason} Local edits were saved in "${recovery}".`;
+				const conflict = new PdfSaveConflictError(message);
+				session.conflictError = conflict;
+				if (!session.disposed) {
+					this.dropSession(session.path);
+					await this.adapter.onExternalConflict(session.file, session.path, message);
+				}
+				throw conflict;
+			}
+			throw new Error(`${reason} Local edits could not be saved to the original PDF.`);
+		});
+	}
+
 	private enqueueInMemory<T>(session: PdfWorkingSession<File>, task: () => Promise<T>): Promise<T> {
-		const next = session.inMemoryQueue.then(task);
+		session.inMemoryJobs++;
+		const next = session.inMemoryQueue.then(task).finally(() => { session.inMemoryJobs--; });
 		session.inMemoryQueue = next.then(() => undefined, () => undefined);
 		return next;
 	}
 
 	private dropSession(path: string): void {
 		const session = this.sessions.get(path);
-		if (!session) return;
-		session.disposed = true;
-		this.clearSessionTimers(session);
-		session.pendingAddedRefs.clear();
-		session.cachedSerialized = null;
-		this.sessions.delete(path);
-		this.adapter.onHistoryChanged?.(session.file, session.path);
-		this.adapter.onSaveStatusChanged?.(session.file, session.path);
-		this.adapter.onSessionDropped?.(session.file, session.path);
+		const state = session ?? this.suspended.get(path);
+		if (!state) return;
+		if (session) {
+			session.disposed = true;
+			this.clearSessionTimers(session);
+			session.pendingAddedRefs.clear();
+			session.cachedSerialized = null;
+			this.sessions.delete(path);
+		}
+		this.suspended.delete(path);
+		this.adapter.onHistoryChanged?.(state.file, path);
+		this.adapter.onSaveStatusChanged?.(state.file, path);
+		this.adapter.onSessionDropped?.(state.file, path);
 	}
 
-	private evictCleanSessionsIfNeeded(incomingPath: string, incomingByteLength: number): void {
-		const cleanSessions = () => [...this.sessions.values()]
-			.filter((s) => s.path !== incomingPath && !((s.overlayPages.size || s.standaloneRefs.size) && this.adapter.isOpen?.(s.file)) && s.revision <= s.flushedRevision && !s.isFlushing)
-			.sort((a, b) => a.lastUsed - b.lastUsed);
+	private suspendSession(session: PdfWorkingSession<File>): void {
+		const context = PDFContext.create();
+		this.suspended.set(session.path, {
+			file: session.file, path: session.path, lastDiskFingerprint: session.lastDiskFingerprint,
+			openedStat: session.openedStat, revision: session.revision, sessionFingerprint: session.sessionFingerprint,
+			externalModifyEpoch: session.externalModifyEpoch, externalVerifyInFlight: false,
+			pendingAddedRefs: session.pendingAddedRefs, overlayPages: session.overlayPages, standaloneRefs: session.standaloneRefs,
+			canvasDirtyRevision: session.canvasDirtyRevision,
+			pageNotes: session.pageNotes, undoCursor: session.undoCursor,
+			undoStack: session.undoStack.map((entry) => ({
+				...entry, patches: entry.patches.map((patch) => copyUndoPatch(patch, context)),
+			})),
+		});
+		session.disposed = true;
+		this.clearSessionTimers(session);
+		this.sessions.delete(session.path);
+	}
 
-		while (this.sessions.size >= this.maxOpenSessions) {
-			const victim = cleanSessions()[0];
-			if (!victim) break;
-			this.dropSession(victim.path);
-		}
-
-		let cleanBytes = cleanSessions().reduce((sum, s) => sum + s.baseBytes.byteLength, 0);
-		while (cleanBytes + incomingByteLength > this.maxCleanBaseBytes) {
-			const victim = cleanSessions()[0];
-			if (!victim) break;
-			cleanBytes -= victim.baseBytes.byteLength;
-			this.dropSession(victim.path);
+	private evictCleanSessionsIfNeeded(incoming?: { path: string; bytes: number }): void {
+		try {
+			for (const [path, session] of this.suspended) {
+				if (path !== incoming?.path && !this.adapter.isOpen?.(session.file)) this.dropSession(path);
+			}
+			let cleanBytes = incoming?.bytes ?? 0;
+			const candidates: { session: PdfWorkingSession<File>; open: boolean }[] = [];
+			for (const session of this.sessions.values()) {
+				if (session.path === incoming?.path || session.revision > session.flushedRevision || session.isFlushing) continue;
+				cleanBytes += session.baseBytes.byteLength;
+				if (session.inMemoryJobs) continue;
+				const open = this.adapter.isOpen?.(session.file) ?? false;
+				if (open && (this.adapter.isActive?.(session.file) ??
+					Boolean(session.overlayPages.size || session.standaloneRefs.size))) continue;
+				candidates.push({ session, open });
+			}
+			candidates.sort((a, b) => Number(a.open) - Number(b.open) || a.session.lastUsed - b.session.lastUsed);
+			for (const { session, open } of candidates) {
+				if (this.sessions.size + (incoming ? 1 : 0) <= this.maxOpenSessions && cleanBytes <= this.maxCleanBaseBytes) break;
+				if (open && this.adapter.isActive && session.revision) this.suspendSession(session);
+				else this.dropSession(session.path);
+				cleanBytes -= session.baseBytes.byteLength;
+			}
+		} catch {
+			// Layout queries can fail during a workspace transition. Retain the
+			// sessions until the next trim instead of interrupting a save.
 		}
 	}
 }

@@ -33,7 +33,6 @@ export type PdfObjectUndoPatch =
 		kind: 'recolor';
 		pageIndex: number;
 		targetRef: PDFRef;
-		dict: PDFDict;
 		prevC: PDFObject | undefined;
 		nextC: PDFObject;
 		prevAP: PDFObject | undefined;
@@ -43,7 +42,6 @@ export type PdfObjectUndoPatch =
 		kind: 'note';
 		pageIndex: number;
 		targetRef: PDFRef;
-		dict: PDFDict;
 		prevContents: PDFObject | undefined;
 		nextContents: PDFObject | undefined;
 		prevRC: PDFObject | undefined;
@@ -380,20 +378,22 @@ export function applyUndoPatchToDoc(
 				else page.node.set(annotsKey, nextValue);
 				dirtyRefs.push(patch.pageRef);
 			} else if (patch.kind === 'recolor') {
+				const dict = pdfDoc.context.lookup(patch.targetRef, PDFDict);
 				const cVal = direction === 'undo' ? patch.prevC : patch.nextC;
 				const apVal = direction === 'undo' ? patch.prevAP : patch.nextAP;
-				if (cVal === undefined) patch.dict.delete(cKey);
-				else patch.dict.set(cKey, cVal);
-				if (apVal === undefined) patch.dict.delete(apKey);
-				else patch.dict.set(apKey, apVal);
+				if (cVal === undefined) dict.delete(cKey);
+				else dict.set(cKey, cVal);
+				if (apVal === undefined) dict.delete(apKey);
+				else dict.set(apKey, apVal);
 				dirtyRefs.push(patch.targetRef);
 			} else {
+				const dict = pdfDoc.context.lookup(patch.targetRef, PDFDict);
 				const contentsVal = direction === 'undo' ? patch.prevContents : patch.nextContents;
 				const rcVal = direction === 'undo' ? patch.prevRC : undefined;
-				if (contentsVal === undefined) patch.dict.delete(contentsKey);
-				else patch.dict.set(contentsKey, contentsVal);
-				if (rcVal === undefined) patch.dict.delete(rcKey);
-				else patch.dict.set(rcKey, rcVal);
+				if (contentsVal === undefined) dict.delete(contentsKey);
+				else dict.set(contentsKey, contentsVal);
+				if (rcVal === undefined) dict.delete(rcKey);
+				else dict.set(rcKey, rcVal);
 				dirtyRefs.push(patch.targetRef);
 			}
 		}
@@ -403,6 +403,32 @@ export function applyUndoPatchToDoc(
 			dirtyRefs,
 		};
 	});
+}
+
+/** Rebinds only undo values to a new context. Indirect references are stable
+ * when a suspended editing session resumes from its exact saved bytes. */
+export function copyUndoPatch(patch: PdfObjectUndoPatch, context: PDFContext): PdfObjectUndoPatch {
+	function copy<T extends PDFObject>(value: T): T;
+	function copy(value: PDFObject | undefined): PDFObject | undefined;
+	function copy(value: PDFObject | undefined): PDFObject | undefined {
+		if (value instanceof PDFArray) {
+			const array = PDFArray.withContext(context);
+			for (const item of value.asArray()) array.push(copy(item));
+			return array;
+		}
+		if (value instanceof PDFDict) {
+			const dict = PDFDict.withContext(context);
+			for (const [key, item] of value.entries()) dict.set(key, copy(item));
+			return dict;
+		}
+		if (value instanceof PDFRawStream) return PDFRawStream.of(copy(value.dict), value.getContents().slice());
+		return value?.clone(context);
+	}
+	if (patch.kind === 'annots') return { ...patch, prevAnnots: copy(patch.prevAnnots), nextAnnots: copy(patch.nextAnnots) };
+	if (patch.kind === 'recolor') return {
+		...patch, prevC: copy(patch.prevC), nextC: copy(patch.nextC), prevAP: copy(patch.prevAP), nextAP: copy(patch.nextAP),
+	};
+	return { ...patch, prevContents: copy(patch.prevContents), nextContents: copy(patch.nextContents), prevRC: copy(patch.prevRC) };
 }
 
 /** Validates the appended incremental trailer/xref block without reparsing the full PDF. */
@@ -716,6 +742,7 @@ export function replaceOverlappingHighlightsInDoc(
 	const validated: ValidatedReplacementHighlight[] = [];
 	const optionsByPage = new Map<number, ValidatedReplacementHighlight[]>();
 	const pagePlans = new Map<number, ReplacementPagePlan>();
+	const remainders: ValidatedReplacementHighlight[] = [];
 
 	for (const options of optionsList) {
 		const { pageIndex, quadPoints, box, color, opacity = DEFAULT_OPACITY, quote } = options;
@@ -784,9 +811,9 @@ export function replaceOverlappingHighlightsInDoc(
 				continue;
 			}
 
-			const overlaps = pageOptions.some(({ options, polygons }) => boxesOverlap(geometry.box, options.box) &&
-				geometry.polygons.some((existing) => polygons.some((incoming) => polygonsHavePositiveAreaIntersection(existing, incoming))));
-			if (!overlaps) continue;
+			const cuts = pageOptions.flatMap(({ options, polygons }) => boxesOverlap(geometry.box, options.box) ? polygons : [])
+				.filter((incoming) => geometry.polygons.some((existing) => polygonsHavePositiveAreaIntersection(existing, incoming)));
+			if (!cuts.length) continue;
 
 			if (!(value instanceof PDFRef)) {
 				throw new Error('Inscribe PDF: an overlapping /Highlight is a direct annotation with no stable reference; replacement was not saved.');
@@ -801,6 +828,25 @@ export function replaceOverlappingHighlightsInDoc(
 			if (unsupportedReason) {
 				throw new Error(`Inscribe PDF: an overlapping highlight cannot be replaced safely: ${unsupportedReason} The PDF was not changed.`);
 			}
+			const strips = geometry.polygons.flatMap(({ points }) => {
+				let pieces: PdfPoint[][] = [points];
+				for (const cut of cuts) pieces = pieces.flatMap((piece) => subtractQuad(piece, cut));
+				return pieces.flatMap(polygonQuads);
+			});
+			if (strips.length) {
+				const points = strips.flat();
+				const box = {
+					left: Math.min(...points.map(({ x }) => x)), right: Math.max(...points.map(({ x }) => x)),
+					bottom: Math.min(...points.map(({ y }) => y)), top: Math.max(...points.map(({ y }) => y)),
+				};
+				const quadPoints = strips.flatMap(([a, b, c, d]) => [a.x, a.y, b.x, b.y, d.x, d.y, c.x, c.y]);
+				const parsed = parseQuadPolygons(quadPoints, box);
+				if (!parsed.valid) throw new Error(`Inscribe PDF: could not preserve the remainder of the overlapping highlight. ${parsed.reason}`);
+				const color = readRgbColor(context, dict)!; // Verified by the overlap guard.
+				const appearance = checkRecolorAppearance(context, dict, geometry, readQuadPoints(context, dict)!, color);
+				const opacity = appearance.graphicsState?.ca ?? DEFAULT_OPACITY;
+				remainders.push({ options: { pageIndex, box, quadPoints, color }, opacity, quote: '', polygons: parsed.polygons });
+			}
 			plan.removals.add(value.toString());
 			removedRefs.push(value);
 		}
@@ -808,7 +854,9 @@ export function replaceOverlappingHighlightsInDoc(
 
 	return withExplicitSnapshotTracking(pdfDoc, baseSnapshot, () => {
 		const addedAnnotations: { ref: PDFRef; replacement: ValidatedReplacementHighlight }[] = [];
-		for (const replacement of validated) {
+		// New selections lead the additions, so note creation targets the new
+		// highlight rather than one of the fragments surviving the overlap.
+		for (const replacement of [...validated, ...remainders]) {
 			const { options, opacity, quote } = replacement;
 			const { pageIndex, quadPoints, box, color } = options;
 			const apRef = context.register(createHighlightAppearance(context, quadPoints, box, color, opacity));
@@ -1023,6 +1071,70 @@ function polygonsHavePositiveAreaIntersection(first: QuadPolygon, second: QuadPo
 		}
 	}
 	return true;
+}
+
+const QUAD_EPSILON = 1e-8;
+
+function cross(a: PdfPoint, b: PdfPoint, c: PdfPoint): number {
+	return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+}
+
+/** Partition a convex polygon into the parts outside the four cut edges.
+ * Each edge consumes only the still-inside part, keeping fragments disjoint. */
+function subtractQuad(subject: PdfPoint[], cut: QuadPolygon): PdfPoint[][] {
+	let inside = subject;
+	const outside: PdfPoint[][] = [];
+	const winding = Math.sign(cross(cut.points[0], cut.points[1], cut.points[2]));
+	for (let i = 0; i < cut.points.length && inside.length; i++) {
+		const a = cut.points[i]!;
+		const b = cut.points[(i + 1) % cut.points.length]!;
+		const next: PdfPoint[] = [];
+		const fragment: PdfPoint[] = [];
+		let prev = inside[inside.length - 1]!;
+		let prevSide = winding * cross(a, b, prev);
+		for (const point of inside) {
+			const side = winding * cross(a, b, point);
+			if ((side < 0 && prevSide > 0) || (side > 0 && prevSide < 0)) {
+				const t = prevSide / (prevSide - side);
+				const intersection = { x: prev.x + (point.x - prev.x) * t, y: prev.y + (point.y - prev.y) * t };
+				next.push(intersection);
+				fragment.push(intersection);
+			}
+			if (side >= 0) next.push(point);
+			if (side <= 0) fragment.push(point);
+			prev = point;
+			prevSide = side;
+		}
+		if (fragment.length >= 3) outside.push(fragment);
+		inside = next.length >= 3 ? next : [];
+	}
+	const hasIntersectionArea = inside.some((point, i) => Math.abs(cross(
+		inside[(i + inside.length - 1) % inside.length]!, point, inside[(i + 1) % inside.length]!,
+	)) >= QUAD_EPSILON);
+	return hasIntersectionArea ? outside : [subject];
+}
+
+type QuadPoints = QuadPolygon['points'];
+
+/** Encode convex fragments as real four-corner PDF quads, including triangular remainders. */
+function polygonQuads(polygon: PdfPoint[]): QuadPoints[] {
+	const points = polygon.filter((point, i) => Math.abs(cross(
+		polygon[(i + polygon.length - 1) % polygon.length]!, point, polygon[(i + 1) % polygon.length]!,
+	)) >= QUAD_EPSILON);
+	const quads: QuadPoints[] = [];
+	const first = points[0];
+	if (!first) return quads;
+	let i = 1;
+	for (; i + 2 < points.length; i += 2) quads.push([first, points[i]!, points[i + 1]!, points[i + 2]!]);
+	if (i + 1 < points.length) {
+		const b = points[i]!;
+		const c = points[i + 1]!;
+		const center = { x: (first.x + b.x + c.x) / 3, y: (first.y + b.y + c.y) / 3 };
+		const midpoint = (a: PdfPoint, z: PdfPoint) => ({ x: (a.x + z.x) / 2, y: (a.y + z.y) / 2 });
+		const ab = midpoint(first, b), bc = midpoint(b, c), ca = midpoint(c, first);
+		quads.push([first, ab, center, ca], [b, bc, center, ab], [c, ca, center, bc]);
+	}
+	return quads;
 }
 
 /** The geometry of a /Highlight annotation, or null if the ref isn't one (or
@@ -1932,7 +2044,7 @@ export function recolorHighlightInDoc(
 		return {
 			result: {
 				updatedCount: 1,
-				patches: [{ kind: 'recolor', pageIndex, targetRef: resolvedRef, dict, prevC, nextC, prevAP, nextAP }],
+				patches: [{ kind: 'recolor', pageIndex, targetRef: resolvedRef, prevC, nextC, prevAP, nextAP }],
 			},
 			dirtyRefs: [resolvedRef],
 		};
@@ -2172,7 +2284,6 @@ export function setHighlightNoteInDoc(
 					kind: 'note',
 					pageIndex: target.pageIndex,
 					targetRef: location.ref,
-					dict: location.dict,
 					prevContents,
 					nextContents,
 					prevRC,
