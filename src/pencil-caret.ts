@@ -53,9 +53,10 @@ export function pencilGlyphPointInTextLayer(
 	textLayer: HTMLElement,
 	contact: PencilContact,
 	skipBoundsCheck = false,
+	startSlop = 0,
 ): PencilCaretPoint | null {
 	return (skipBoundsCheck || pencilContactInTextLayer(textLayer, contact))
-		? readGlyphPoint(document, textLayer, contact)
+		? readGlyphPoint(document, textLayer, contact, startSlop)
 		: null;
 }
 
@@ -105,8 +106,19 @@ function pointInBounds(bounds: DOMRect, x: number, y: number): boolean {
 	return bounds.width > 0 && bounds.height > 0 && x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom;
 }
 
-function readGlyphPoint(document: Document, textLayer: HTMLElement, { x, y }: PencilContact): PencilCaretPoint | null {
-	return resolveTextCaretCandidate(document, textLayer, readCaretPoint(document, x, y), x, y, true)?.point ?? null;
+function readGlyphPoint(document: Document, textLayer: HTMLElement, { x, y }: PencilContact, startSlop = 0): PencilCaretPoint | null {
+	const caret = readCaretPoint(document, x, y);
+	if (caret?.node.nodeType === 3 && !isValidTextCaretPoint(caret, textLayer)) return null;
+	const direct = resolveTextCaretCandidate(document, textLayer, caret, x, y, true, startSlop);
+	if (direct || !startSlop) return direct?.point ?? null;
+	let nearest: PencilCaretResolution | null = null;
+	const near = Math.min(3, startSlop);
+	for (const [dx, dy] of [[near, 0], [-near, 0], [startSlop, 0], [-startSlop, 0], [0, startSlop], [0, -startSlop]] as const) {
+		const point = readCaretPoint(document, x + dx, y + dy);
+		const candidate = resolveTextCaretCandidate(document, textLayer, point, x, y, true, startSlop);
+		if (candidate && (!nearest || candidate.distance < nearest.distance)) nearest = candidate;
+	}
+	return nearest?.point ?? null;
 }
 
 /** Resolve only a visible Text caret near the Pencil's actual contact point. */
@@ -225,6 +237,7 @@ function resolveTextCaretCandidate(
 	clientX: number,
 	clientY: number,
 	glyphOnly = false,
+	startSlop = 0,
 ): PencilCaretResolution | null {
 	if (!point || !isValidTextCaretPoint(point, textLayer)) return null;
 	const textNode = point.node as Text;
@@ -260,8 +273,8 @@ function resolveTextCaretCandidate(
 			!Number.isFinite(rect.top) || !Number.isFinite(rect.bottom) || rect.height <= 0) continue;
 		const horizontalGap = clientX < rect.left ? rect.left - clientX : clientX > rect.right ? clientX - rect.right : 0;
 		const verticalGap = clientY < rect.top ? rect.top - clientY : clientY > rect.bottom ? clientY - rect.bottom : 0;
-		if (glyphOnly && (horizontalGap !== 0 || verticalGap !== 0)) continue;
-		const contactSlop = Math.min(CARET_CONTACT_SLOP_MAX_PX,
+		if (glyphOnly && (horizontalGap > startSlop || verticalGap > startSlop)) continue;
+		const contactSlop = glyphOnly ? startSlop : Math.min(CARET_CONTACT_SLOP_MAX_PX,
 			Math.max(CARET_CONTACT_SLOP_MIN_PX, rect.height * 0.5));
 		if (horizontalGap > contactSlop || verticalGap > contactSlop) continue;
 		const distance = Math.hypot(horizontalGap, verticalGap);

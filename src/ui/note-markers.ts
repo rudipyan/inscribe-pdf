@@ -1,3 +1,4 @@
+import type { SessionPageNote } from '../annotate';
 import { setIcon } from 'obsidian';
 import type { NoteMarkerPosition } from '../note-marker-positions';
 import { bindNoteMarkerDragging } from './note-marker-drag';
@@ -43,6 +44,11 @@ interface NoteMarkerLayerState {
 }
 
 const layerStates = new WeakMap<HTMLElement, NoteMarkerLayerState>();
+export interface LiveNoteMarkers {
+	notes: readonly SessionPageNote[];
+	project(point: { x: number; y: number }): { x: number; y: number };
+}
+
 const ANNOTATION_SELECTOR = '.highlightAnnotation[data-annotation-id]';
 const MARKER_CLASS = 'clickable-icon study-pdf-note-marker';
 const MARKER_HIT_AREA_PX = 44;
@@ -221,10 +227,11 @@ export function updateNoteMarkers(
 	viewportHeight?: number,
 	positions?: NoteMarkerPositionAccess,
 	viewportWidth?: number,
+	live?: LiveNoteMarkers,
 ): void {
 	const entries: NoteMarkerEntry[] = [];
 	const seen = new Set<string>();
-	for (const section of layer.querySelectorAll<HTMLElement>(ANNOTATION_SELECTOR)) {
+	for (const section of live ? [] : layer.querySelectorAll<HTMLElement>(ANNOTATION_SELECTOR)) {
 		const id = section.getAttribute('data-annotation-id');
 		if (!id || !PDF_REFERENCE_ID.test(id) || seen.has(id)) continue;
 		seen.add(id);
@@ -238,6 +245,23 @@ export function updateNoteMarkers(
 		const key = JSON.stringify([id, geometry]);
 		entries.push({ id, key, position: positions?.get(key), top: section.style.top || '0px', note,
 			...adjacentMarker(section, viewportWidth), ...markerColors(annotation.color) });
+	}
+
+	if (live && viewportWidth && viewportHeight) {
+		for (const { id, rect, note, color, subtype } of live.notes) {
+			const [left, bottom, right, top] = rect;
+			const start = live.project({ x: left, y: bottom });
+			const end = live.project({ x: right, y: top });
+			const minX = Math.min(start.x, end.x);
+			const maxX = Math.max(start.x, end.x);
+			const minY = Math.min(start.y, end.y);
+			if (![minX, maxX, minY].every(Number.isFinite)) continue;
+			const key = JSON.stringify([id, rect]);
+			const x = subtype === 'Text' ? (minX + maxX) * viewportWidth / 2
+				: Math.max(22, Math.min(viewportWidth - 22, maxX * viewportWidth + 26));
+			entries.push({ id, key, note, position: positions?.get(key), anchorX: x, left: `${x}px`,
+				top: `${minY * viewportHeight}px`, ...markerColors(color) });
+		}
 	}
 
 	spaceAdjacentMarkers(entries, viewportHeight);

@@ -259,7 +259,7 @@ describe('rendered note layer watchers', () => {
 		expect(fixture.originalTask.destroy).not.toHaveBeenCalled();
 		expect(fixture.tasks).toHaveLength(0);
 		watcher.dispose();
-		expect(fixture.bus._off).toHaveBeenCalledTimes(2);
+		expect(fixture.bus._off).toHaveBeenCalledTimes(3);
 		watcher.refresh([0]);
 		expect(publish).toHaveBeenCalledTimes(3);
 	});
@@ -289,7 +289,7 @@ describe('rendered note layer watchers', () => {
 		fixture.listeners.get('annotationlayerrendered')!({ source: { id: 1 } });
 		expect(publish).toHaveBeenCalledOnce();
 		watcher.dispose();
-		expect(fixture.bus._off).toHaveBeenCalledTimes(2);
+		expect(fixture.bus._off).toHaveBeenCalledTimes(3);
 	});
 
 	it('does not accept an unready or unsupported native event bus', () => {
@@ -461,6 +461,23 @@ describe('Obsidian PDF in-place integration', () => {
 		reject(new Error('read failed after close'));
 		await pending;
 		expect(f.originalLoad).not.toHaveBeenCalled();
+	});
+
+	it('suppresses an exact own-write timestamp and size without a vault read, and verifies a different timestamp', async () => {
+		const f = makeViewer();
+		const bytes = new Uint8Array([2]);
+		const token = await f.view.prepareInPlacePdfWrite(bytes, undefined, 200);
+		expect(token).not.toBeNull();
+		Object.assign(f.file, { stat: { mtime: 200, size: 1 } });
+		f.save(bytes);
+		await f.rawView.onLoadFile(f.file);
+		expect(f.app.vault.readBinary).not.toHaveBeenCalled();
+		expect(f.originalLoad).not.toHaveBeenCalled();
+		Object.assign(f.file, { stat: { mtime: 201, size: 1 } });
+		f.save(new Uint8Array([3]));
+		await f.rawView.onLoadFile(f.file);
+		expect(f.app.vault.readBinary).toHaveBeenCalledOnce();
+		expect(f.originalLoad).toHaveBeenCalledOnce();
 	});
 
 	it('rejects a pdfDocument setter instead of accidentally resetting every page', async () => {

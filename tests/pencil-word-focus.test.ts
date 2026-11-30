@@ -166,29 +166,29 @@ function publishWordFocus(f: ReturnType<typeof fixture>) {
 	expect(f.state.hasRange).toBe(true);
 }
 
-describe('Pencil whole-word focus reuse', () => {
-	it('uses fresh word geometry and falls back to the native caret when geometry moves', () => {
+describe('Pencil character focus', () => {
+	it('resolves character focus from fresh native geometry', () => {
 		const f = fixture();
 		publishWordFocus(f);
 		const nativeReads = f.caretReads();
 		f.move(12);
-		expect(f.caretReads()).toBe(nativeReads);
-		expect(f.wordRangeReads()).toBe(1);
+		expect(f.caretReads()).toBe(nativeReads + 1);
+		expect(f.wordRangeReads()).toBe(0);
 
 		f.setWordRect('5:9', [{ left: 30, right: 40, top: 0, bottom: 10, width: 10, height: 10 }]);
 		f.move(12);
-		expect(f.caretReads()).toBe(nativeReads + 1);
+		expect(f.caretReads()).toBe(nativeReads + 2);
 		expect(f.state.hasRange).toBe(true);
 	});
 
-	it('checks transforms only after fresh geometry confirms the pointer is still over the word', () => {
+	it('avoids checking ancestor transforms during character tracking', () => {
 		const f = fixture();
 		publishWordFocus(f);
 		f.move(12);
 		const transformReads = f.transformStyleReads();
 		f.move(5);
 		expect(f.transformStyleReads()).toBe(transformReads);
-		expect(f.caretReads()).toBe(3);
+		expect(f.caretReads()).toBe(4);
 	});
 
 	it('rejects word edges, whitespace, and out-of-layer points', () => {
@@ -276,7 +276,7 @@ describe('Pencil whole-word focus reuse', () => {
 		expect(outsideViewport.caretReads()).toBe(outsideReads + 1);
 	});
 
-	it('does not cache the anchor word and keeps reverse selections directional', () => {
+	it('keeps reverse selections directional while following the precise caret', () => {
 		const anchorWord = fixture();
 		publishWordFocus(anchorWord);
 		anchorWord.setCaretOffset(5, 2);
@@ -293,9 +293,9 @@ describe('Pencil whole-word focus reuse', () => {
 		const reverseReads = reverse.caretReads();
 		reverse.setCaretOffset(5.5, 3);
 		reverse.move(5.5);
-		expect(reverse.caretReads()).toBe(reverseReads);
-		expect(reverse.selection.anchorOffset).toBe(9);
-		expect(reverse.selection.focusOffset).toBe(0);
+		expect(reverse.caretReads()).toBe(reverseReads + 1);
+		expect(reverse.selection.anchorOffset).toBe(6);
+		expect(reverse.selection.focusOffset).toBe(3);
 	});
 
 	it('does not publish a cache when native writes throw or silently miss the requested endpoints', () => {

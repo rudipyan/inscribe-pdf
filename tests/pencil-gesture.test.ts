@@ -173,7 +173,7 @@ function fixture(initialX = 1, initialOffset = 1, initialY = 0) {
 	const plugin = new StudyPdf() as any;
 	plugin.applyPencilSelectionColor = vi.fn();
 	plugin.refreshSelectionOverlay = vi.fn();
-	const gesture = { selection: state };
+	const gesture = { selection: state, textLayer, pdfView: { getPageIndexAtPoint: () => null } };
 	return {
 		text, textLayer, document, selection, state, plugin, gesture,
 		setContactInsideWord: (value: boolean) => { contactInsideWord = value; },
@@ -203,7 +203,7 @@ describe('PDF word selection on right-click', () => {
 });
 
 describe('Pencil text-selection updates', () => {
-	it.each([[5, 32, 0, 9], [40, 21, 9, 0]])('starts at the first word crossed from margin x=%i', (startX, endX, anchorOffset, focusOffset) => {
+	it.each([[5, 32, 0, 6], [40, 21, 9, 1]])('starts at the first word crossed from margin x=%i and stops at the lifted character', (startX, endX, anchorOffset, focusOffset) => {
 		const f = fixture();
 		const layer = f.textLayer as unknown as HTMLElement;
 		const body = f.addTextNode('word next', { left: 20, right: 38, top: 0, bottom: 10, width: 18, height: 10 });
@@ -238,11 +238,11 @@ describe('Pencil text-selection updates', () => {
 		expect(f.selection.rangeCount).toBe(0);
 	});
 
-	it.each(['drag', 'tap', 'link', 'finger'] as const)('routes a page-background Pencil %s through the touch handlers', async (mode) => {
+	it.each(['drag', 'select', 'tap', 'link', 'finger'] as const)('routes a page-background Pencil %s through the touch handlers', async (mode) => {
 		const f = fixture();
 		const pageSelector = 'div.page[data-page-number]';
 		const page = { nodeType: 1, closest: (selector: string) => selector === pageSelector ? page : null };
-		const target = { nodeType: 1, closest: (selector: string) => selector === pageSelector || mode === 'link' ? page : null };
+		const target = { nodeType: 1, closest: (selector: string) => selector === pageSelector || (mode === 'link' && selector.startsWith('a, button')) ? page : null };
 		const layer = Object.assign(f.textLayer, {
 			matches: (selector: string) => selector === '.textLayer',
 			closest: (selector: string) => selector === pageSelector ? page : selector === '.textLayer' ? f.textLayer : null,
@@ -252,18 +252,19 @@ describe('Pencil text-selection updates', () => {
 		const right = {};
 		const pdfView = {
 			file: { path: 'example.pdf' },
-			containerEl: { ownerDocument: f.document, contains: (node: unknown) => node === target || node === layer },
+			containerEl: { ownerDocument: f.document, contains: (node: unknown) => node === target || node === layer || layer.contains(node) },
 			getToolbarRightElement: () => right,
 			getPageElement: () => layer,
 			getPageViewport: () => ({ convertToPdfPoint: (x: number, y: number) => [x, y] }),
 			findPageIndexForNode: () => 0,
 		};
 		vi.mocked(getAllPdfViews).mockReturnValue([pdfView as never]);
-		f.plugin.annotationToolbars.set(right, { highlighting: true, colorId: f.plugin.settings.colors[0].id, toolbar: { el: { contains: () => false } } });
+		f.plugin.annotationToolbars.set(right, { highlighting: mode !== 'select', colorId: f.plugin.settings.colors[0].id, toolbar: { el: { contains: () => false } } });
 		f.plugin.cancelPendingSelectionUpdate = vi.fn();
 		f.plugin.scheduleSelectionUpdate = vi.fn();
 		f.plugin.isCapturedPdfCurrent = () => true;
 		f.plugin.performHighlight = vi.fn();
+		f.plugin.showSelectionActions = vi.fn();
 		const context = { capture: { file: pdfView.file }, pdfView, segments: [{ pageIndex: 0 }] };
 		f.plugin.trySelectionContext = () => context;
 		f.selection.toString = () => 'word next';
@@ -276,47 +277,67 @@ describe('Pencil text-selection updates', () => {
 
 		f.plugin.handleStylusTouchStart(f.document, start);
 		expect(start.preventDefault).not.toHaveBeenCalled();
-		expect(Boolean(f.plugin.pencilGesture)).toBe(mode === 'drag' || mode === 'tap');
-		const lift = { ...touch, clientX: mode === 'drag' ? 32 : 5 };
+		expect(Boolean(f.plugin.pencilGesture)).toBe(mode === 'drag' || mode === 'select' || mode === 'tap');
+		const lift = { ...touch, clientX: mode === 'drag' || mode === 'select' ? 32 : 5 };
 		await f.plugin.handleStylusTouchEnd(f.document, { touches: [], changedTouches: [lift] });
 
 		expect(f.plugin.performHighlight).toHaveBeenCalledTimes(mode === 'drag' ? 1 : 0);
 		if (mode === 'tap') expect(f.plugin.scheduleSelectionUpdate).toHaveBeenCalledWith(0);
 		if (mode === 'drag') expect(f.plugin.performHighlight).toHaveBeenCalledWith(context, expect.anything());
+		if (mode === 'select') expect(f.plugin.showSelectionActions).toHaveBeenCalledWith(context, expect.anything());
 	});
 
-	it('writes selection and overlay geometry once while stylus moves inside the same snapped word', () => {
+	it('writes the selection once per changed character rather than once per move event', () => {
 		const f = fixture();
+		f.setCaretOffset(12, 6);
 		f.plugin.applyPencilGesturePoint(f.gesture, 11, 5);
-		const nativeCaretReadsAfterPublication = f.getCaretReads();
 		for (let index = 0; index < 100; index++) {
 			f.plugin.applyPencilGesturePoint(f.gesture, index % 2 === 0 ? 11 : 12, 5);
 		}
-
-		expect(f.state.hasRange).toBe(true);
-		expect(f.getCaretReads()).toBe(nativeCaretReadsAfterPublication);
-		expect(f.getWordRectReads(f.text)).toBe(100);
+		expect(f.selection.focusOffset).toBe(6);
 		expect(f.selection.setBaseAndExtent).toHaveBeenCalledOnce();
 		expect(f.selection.removeAllRanges).not.toHaveBeenCalled();
 		expect(f.selection.extend).not.toHaveBeenCalled();
 		expect(f.plugin.refreshSelectionOverlay).toHaveBeenCalledOnce();
 
 		f.plugin.applyPencilGesturePoint(f.gesture, 5, 5);
-		expect(f.getCaretReads()).toBe(nativeCaretReadsAfterPublication + 1);
+		expect(f.selection.focusOffset).toBe(2);
 		expect(f.selection.extend).toHaveBeenCalledOnce();
-		expect(f.selection.removeAllRanges).not.toHaveBeenCalled();
 		expect(f.plugin.refreshSelectionOverlay).toHaveBeenCalledTimes(2);
+	});
+
+	it('anchors on the first character near a glyph and extends to a second rendered page', () => {
+		const f = fixture();
+		const first = f.addTextNode('First', { left: 12, right: 22, top: 0, bottom: 10, width: 10, height: 10 });
+		const next = f.addTextNode('Second', { left: 12, right: 24, top: 30, bottom: 40, width: 12, height: 10 });
+		const firstLayer = f.textLayer as unknown as HTMLElement;
+		const secondLayer = {
+			...f.textLayer, contains: (node: unknown) => node === next || node === next.parentElement,
+			getBoundingClientRect: () => ({ left: 0, right: 100, top: 30, bottom: 50, width: 100, height: 20 }),
+		} as unknown as HTMLElement;
+		Object.assign(next, { parentElement: { closest: (selector: string) => selector === '.textLayer' ? secondLayer : null } });
+		f.setCaretResolver((x, y) => {
+			if (y >= 30) return { node: next, offset: 2 };
+			return x >= 12 && x <= 22 ? { node: first, offset: 0 } : { node: firstLayer, offset: 0 };
+		});
+		const state = beginPencilTextSelection(f.document, firstLayer, 0, 6, 5)!;
+		expect(state.anchor).toEqual({ node: first, offset: 0 });
+		expect(extendPencilTextSelection(state, 16, 35, secondLayer)).toBe(true);
+		expect(f.selection.setBaseAndExtent).toHaveBeenCalledExactlyOnceWith(first, 0, next, 2);
+		expect(extendPencilTextSelection(state, 16, 25, null)).toBe(false);
+		expect(state.hasRange).toBe(true);
 	});
 
 	it('rejects layer-element and endOfContent-element caret boundaries when beginning', () => {
 		const f = fixture();
-		f.setCaretPoint(1, f.textLayer as unknown as Node, 0);
+		f.setCaretResolver(() => ({ node: f.textLayer as unknown as Node, offset: 0 }));
 		expect(beginPencilTextSelection(f.document, f.textLayer as unknown as HTMLElement, 0, 1, 0)?.anchor).toBeNull();
 	});
 
 	it('rejects endOfContent-element caret boundaries when beginning', () => {
 		const f = fixture();
-		f.setCaretPoint(1, f.createBoundaryElement('endOfContent') as unknown as Node, 0);
+		const sentinel = f.createBoundaryElement('endOfContent') as unknown as Node;
+		f.setCaretResolver(() => ({ node: sentinel, offset: 0 }));
 		expect(beginPencilTextSelection(f.document, f.textLayer as unknown as HTMLElement, 0, 1, 0)?.anchor).toBeNull();
 	});
 
@@ -461,22 +482,22 @@ describe('Pencil text-selection updates', () => {
 		expect(f.getCaretReads()).toBeLessThanOrEqual(9);
 	});
 
-	it('clears an off-layer preview once and repaints when the Pencil returns to text', () => {
+	it('retains selection across a page gap and resumes when the Pencil returns to text', () => {
 		const f = fixture();
 		f.plugin.applyPencilGesturePoint(f.gesture, 5, 0);
 		f.plugin.applyPencilGesturePoint(f.gesture, 101, 0);
-		expect(f.state.hasRange).toBe(false);
-		expect(f.selection.isCollapsed).toBe(true);
-		expect(f.plugin.refreshSelectionOverlay).toHaveBeenCalledTimes(2);
+		expect(f.state.hasRange).toBe(true);
+		expect(f.selection.isCollapsed).toBe(false);
+		expect(f.plugin.refreshSelectionOverlay).toHaveBeenCalledTimes(1);
 
 		f.plugin.applyPencilGesturePoint(f.gesture, 101, 0);
-		expect(f.plugin.refreshSelectionOverlay).toHaveBeenCalledTimes(2);
+		expect(f.plugin.refreshSelectionOverlay).toHaveBeenCalledTimes(1);
 		f.plugin.applyPencilGesturePoint(f.gesture, 11, 0);
 		expect(f.state.hasRange).toBe(true);
-		expect(f.plugin.refreshSelectionOverlay).toHaveBeenCalledTimes(3);
+		expect(f.plugin.refreshSelectionOverlay).toHaveBeenCalledTimes(2);
 	});
 
-	it('keeps word-end snapping dependent on contact geometry at the same caret offset', () => {
+	it('preserves the precise caret offset when dragging backwards near word edges', () => {
 		const glyphContact = fixture();
 		glyphContact.plugin.applyPencilGesturePoint(glyphContact.gesture, 5, 0);
 		glyphContact.setCaretOffset(6, 4);
@@ -486,7 +507,7 @@ describe('Pencil text-selection updates', () => {
 		const reversedGlyph = fixture(10, 6);
 		reversedGlyph.setCaretOffset(6, 4);
 		reversedGlyph.plugin.applyPencilGesturePoint(reversedGlyph.gesture, 6, 0);
-		expect(reversedGlyph.selection.focusOffset).toBe(0);
+		expect(reversedGlyph.selection.focusOffset).toBe(4);
 
 		const whitespaceContact = fixture(10, 6);
 		whitespaceContact.setCaretOffset(6, 4);

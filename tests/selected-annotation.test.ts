@@ -42,7 +42,7 @@ function fixture() {
 	let actions!: CandidateChoiceActions;
 	vi.mocked(showColorPaletteModal).mockImplementation((_doc, _position, _candidates, _colors, _default, value) => { actions = value; return popup; });
 	const plugin = Object.create(StudyPdf.prototype) as Harness;
-	Object.assign(plugin, { settings: { colors: [], defaultColorId: '' }, menuGeneration: 0, isUnloading: false,
+	Object.assign(plugin, { pendingHighlightOverlays: new Map(), settings: { colors: [], defaultColorId: '' }, menuGeneration: 0, isUnloading: false,
 		isCapturedPdfCurrent: vi.fn(() => true), getFocusedPdfViewForKeyEvent: vi.fn(() => view), performRemoveTarget: vi.fn(),
 	});
 	const capture = { pdfView: view, file, path: file.path };

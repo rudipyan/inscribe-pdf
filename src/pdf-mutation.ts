@@ -33,6 +33,7 @@ export interface CapturedPdfPress<File extends { path: string }, View extends { 
 	readonly clientX: number;
 	readonly clientY: number;
 	readonly pdfPoint: { readonly x: number; readonly y: number };
+	annotationId?: string;
 }
 
 /**
@@ -104,7 +105,7 @@ export function capturePdfTarget<
 
 export function capturePdfPress<File extends { path: string }, View extends { file: File; containerEl: unknown }>(
 	capture: CapturedPdfTarget<File, View>,
-	press: { pageIndex: number; clientX: number; clientY: number; pdfPoint: { x: number; y: number } },
+	press: { pageIndex: number; clientX: number; clientY: number; pdfPoint: { x: number; y: number }; annotationId?: string },
 ): CapturedPdfPress<File, View> {
 	if (!Number.isInteger(press.pageIndex) || !Number.isFinite(press.clientX) || !Number.isFinite(press.clientY) ||
 		!Number.isFinite(press.pdfPoint.x) || !Number.isFinite(press.pdfPoint.y)) {

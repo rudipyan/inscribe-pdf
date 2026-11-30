@@ -19,15 +19,15 @@ export interface PendingOverlayViewHost {
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const OVERLAY_CLASS = 'study-pdf-highlight-preview study-pdf-pending-highlight-overlay';
 
-/** Renders unflushed in-memory highlights in PDF coordinates onto each open
- * page element so zoom, rotation, and scroll keep overlays aligned until flush. */
+/** Renders session-owned highlights in PDF coordinates for the lifetime of a view. */
 export class PendingHighlightOverlay {
 	private readonly host: PendingOverlayViewHost;
-	private entries: PendingOverlayEntry[] = [];
+	private entriesByPage = new Map<number, PendingOverlayEntry[]>();
 	private readonly svgsByPage = new Map<number, SVGSVGElement>();
 	private readonly unwatch: (() => void) | null;
 	private scaleFrameId: number | null = null;
 	private disposed = false;
+	private selectedRef: string | null = null;
 
 	constructor(host: PendingOverlayViewHost) {
 		this.host = host;
@@ -52,28 +52,38 @@ export class PendingHighlightOverlay {
 
 	sync(entries: readonly PendingOverlayEntry[]): void {
 		if (this.disposed) return;
-		const previousPages = new Set(this.svgsByPage.keys());
-		for (const entry of this.entries) previousPages.add(entry.pageIndex);
-		this.entries = [...entries];
-		const nextPages = new Set(this.entries.map((entry) => entry.pageIndex));
-		const touched = new Set<number>([...previousPages, ...nextPages]);
-		for (const pageIndex of touched) this.renderPage(pageIndex);
+		const previous = this.entriesByPage;
+		const next = new Map<number, PendingOverlayEntry[]>();
+		for (const entry of entries) {
+			const page = next.get(entry.pageIndex);
+			if (page) page.push(entry);
+			else next.set(entry.pageIndex, [entry]);
+		}
+		this.entriesByPage = next;
+		for (const pageIndex of new Set([...previous.keys(), ...next.keys()])) {
+			const before = previous.get(pageIndex);
+			const after = next.get(pageIndex);
+			if (before?.length === after?.length && after?.every((entry, index) => before?.[index] === entry)) continue;
+			this.renderPage(pageIndex);
+		}
 	}
 
-	clearUpToRevision(pageIndexes: readonly number[], maxRevision: number): void {
-		if (this.disposed) return;
-		const pageSet = new Set(pageIndexes);
-		this.entries = this.entries.filter(
-			(entry) => !(pageSet.has(entry.pageIndex) && entry.revision <= maxRevision),
-		);
-		for (const pageIndex of pageSet) this.renderPage(pageIndex);
+	markSelected(page: number, refKey: string): (() => void) | undefined {
+		if (!this.entriesByPage.get(page)?.some((entry) => entry.refKey === refKey)) return undefined;
+		this.selectedRef = refKey;
+		this.renderPage(page);
+		return () => {
+			if (this.selectedRef !== refKey) return;
+			this.selectedRef = null;
+			this.renderPage(page);
+		};
 	}
 
 	renderAll(): void {
 		if (this.disposed) return;
 		const pages = new Set<number>([
 			...this.svgsByPage.keys(),
-			...this.entries.map((entry) => entry.pageIndex),
+			...this.entriesByPage.keys(),
 		]);
 		for (const pageIndex of pages) this.renderPage(pageIndex);
 	}
@@ -88,11 +98,11 @@ export class PendingHighlightOverlay {
 		this.unwatch?.();
 		for (const svg of this.svgsByPage.values()) svg.remove();
 		this.svgsByPage.clear();
-		this.entries = [];
+		this.entriesByPage.clear();
 	}
 
 	private renderPage(pageIndex: number): void {
-		const pageEntries = this.entries.filter((entry) => entry.pageIndex === pageIndex);
+		const pageEntries = this.entriesByPage.get(pageIndex) ?? [];
 		const existingSvg = this.svgsByPage.get(pageIndex);
 		if (pageEntries.length === 0) {
 			if (existingSvg) {
@@ -153,6 +163,7 @@ export class PendingHighlightOverlay {
 					`${tl[0]},${tl[1]} ${tr[0]},${tr[1]} ${br[0]},${br[1]} ${bl[0]},${bl[1]}`,
 				);
 				polygon.setAttribute('fill', entry.colorCss);
+				if (entry.refKey === this.selectedRef) polygon.setAttribute('class', 'study-pdf-selected-overlay');
 				if (entry.opacity < 1) polygon.setAttribute('fill-opacity', String(entry.opacity));
 				svg.appendChild(polygon);
 			}

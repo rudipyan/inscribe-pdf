@@ -105,6 +105,71 @@ interface OverlayPdfView {
 	getPageElement(pageIndex: number): HTMLElement | null;
 }
 
+interface SelectionClip {
+	left: number;
+	top: number;
+	right: number;
+	bottom: number;
+	scroll: HTMLElement;
+	lastUsed: number;
+	sentinels: WeakMap<HTMLElement, HTMLElement | null>;
+}
+
+const selectionClips = new WeakMap<HTMLElement, SelectionClip>();
+
+export function invalidateSelectionClip(pane: HTMLElement): void {
+	selectionClips.delete(pane);
+}
+
+function selectionClip(pane: HTMLElement, scroll: HTMLElement, win: Window): SelectionClip {
+	const now = performance.now();
+	const existing = selectionClips.get(pane);
+	if (existing?.scroll === scroll && now - existing.lastUsed < 180) {
+		existing.lastUsed = now;
+		return existing;
+	}
+	const doc = pane.ownerDocument;
+	const viewport = win.visualViewport;
+	let left = Math.max(0, viewport?.offsetLeft ?? 0);
+	let top = Math.max(0, viewport?.offsetTop ?? 0);
+	let right = Math.min(win.innerWidth, left + (viewport?.width ?? win.innerWidth));
+	let bottom = Math.min(win.innerHeight, top + (viewport?.height ?? win.innerHeight));
+	const intersect = (rect: { left: number; top: number; right: number; bottom: number }) => {
+		left = Math.max(left, rect.left); top = Math.max(top, rect.top);
+		right = Math.min(right, rect.right); bottom = Math.min(bottom, rect.bottom);
+	};
+	intersect(pane.getBoundingClientRect());
+	const scrollRect = scroll.getBoundingClientRect();
+	intersect({ left: scrollRect.left + scroll.clientLeft, top: scrollRect.top + scroll.clientTop,
+		right: scrollRect.left + scroll.clientLeft + scroll.clientWidth,
+		bottom: scrollRect.top + scroll.clientTop + scroll.clientHeight });
+	// The pane/scroller and clipping wrappers bound body-level fixed paint.
+	// Read ancestor geometry once for a contiguous selection or scroll burst.
+	let ancestor = scroll.parentElement;
+	while (ancestor && ancestor !== doc.documentElement) {
+		const style = win.getComputedStyle(ancestor);
+		const clipsX = style.overflowX !== 'visible';
+		const clipsY = style.overflowY !== 'visible';
+		if (clipsX || clipsY) {
+			const rect = ancestor.getBoundingClientRect();
+			if (clipsX) {
+				left = Math.max(left, rect.left + ancestor.clientLeft);
+				right = Math.min(right, rect.left + ancestor.clientLeft + ancestor.clientWidth);
+			}
+			if (clipsY) {
+				top = Math.max(top, rect.top + ancestor.clientTop);
+				bottom = Math.min(bottom, rect.top + ancestor.clientTop + ancestor.clientHeight);
+			}
+		}
+		ancestor = ancestor.parentElement;
+	}
+	const toolbar = pane.querySelector<HTMLElement>('.study-pdf-annotation-toolbar');
+	if (toolbar) top = Math.max(top, toolbar.getBoundingClientRect().bottom);
+	const clip = { left, top, right, bottom, scroll, lastUsed: now, sentinels: new WeakMap<HTMLElement, HTMLElement | null>() };
+	selectionClips.set(pane, clip);
+	return clip;
+}
+
 /** Visual preview only. Saving still captures and validates every selected
  * text fragment separately; this path never walks text nodes or reads PDF data. */
 export function liveSelectionOverlayRects(view: OverlayPdfView, range: Range): OverlayRect[] {
@@ -131,42 +196,8 @@ export function liveSelectionOverlayRects(view: OverlayPdfView, range: Range): O
 				(index === firstPage && layer !== firstLayer) || (index === lastPage && layer !== lastLayer)) return [];
 			layers.push(layer);
 		}
-		const viewport = win.visualViewport;
-		let left = Math.max(0, viewport?.offsetLeft ?? 0);
-		let top = Math.max(0, viewport?.offsetTop ?? 0);
-		let right = Math.min(win.innerWidth, left + (viewport?.width ?? win.innerWidth));
-		let bottom = Math.min(win.innerHeight, top + (viewport?.height ?? win.innerHeight));
-		const intersect = (rect: { left: number; top: number; right: number; bottom: number }) => {
-			left = Math.max(left, rect.left); top = Math.max(top, rect.top);
-			right = Math.min(right, rect.right); bottom = Math.min(bottom, rect.bottom);
-		};
-		intersect(pane.getBoundingClientRect());
-		const scrollRect = scroll.getBoundingClientRect();
-		intersect({ left: scrollRect.left + scroll.clientLeft, top: scrollRect.top + scroll.clientTop,
-			right: scrollRect.left + scroll.clientLeft + scroll.clientWidth,
-			bottom: scrollRect.top + scroll.clientTop + scroll.clientHeight });
-		// The pane/scroller and clipping wrappers bound body-level fixed paint.
-		// This is one ancestor walk per animation frame, never a page/text scan.
-		let ancestor = scroll.parentElement;
-		while (ancestor && ancestor !== doc.documentElement) {
-			const style = win.getComputedStyle(ancestor);
-			const clipsX = style.overflowX !== 'visible';
-			const clipsY = style.overflowY !== 'visible';
-			if (clipsX || clipsY) {
-				const rect = ancestor.getBoundingClientRect();
-				if (clipsX) {
-					left = Math.max(left, rect.left + ancestor.clientLeft);
-					right = Math.min(right, rect.left + ancestor.clientLeft + ancestor.clientWidth);
-				}
-				if (clipsY) {
-					top = Math.max(top, rect.top + ancestor.clientTop);
-					bottom = Math.min(bottom, rect.top + ancestor.clientTop + ancestor.clientHeight);
-				}
-			}
-			ancestor = ancestor.parentElement;
-		}
-		const toolbar = pane.querySelector<HTMLElement>('.study-pdf-annotation-toolbar');
-		if (toolbar) top = Math.max(top, toolbar.getBoundingClientRect().bottom);
+		const clip = selectionClip(pane, scroll, win);
+		const { left, top, right, bottom } = clip;
 		if (right <= left || bottom <= top) return [];
 		const rects: OverlayRect[] = [];
 		for (let index = 0; index < layers.length; index++) {
@@ -181,7 +212,11 @@ export function liveSelectionOverlayRects(view: OverlayPdfView, range: Range): O
 			// PDF.js moves its full-page endOfContent sentinel next to the native
 			// anchor while handles move. It can sit between selected text spans:
 			// split around it rather than truncating the selected text after it.
-			const sentinel = layer.querySelector<HTMLElement>('.endOfContent');
+			let sentinel = clip.sentinels.get(layer);
+			if (sentinel === undefined || (sentinel && !layer.contains(sentinel))) {
+				sentinel = layer.querySelector<HTMLElement>('.endOfContent');
+				clip.sentinels.set(layer, sentinel);
+			}
 			let nativeRanges = [visualRange];
 			if (sentinel && visualRange.intersectsNode(sentinel)) {
 				const before = visualRange.cloneRange();

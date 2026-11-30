@@ -1,3 +1,4 @@
+import { enforcePdfCanvasBudget, type BudgetedPageView } from './pdf-canvas-budget';
 // The ONLY module that touches undocumented Obsidian/PDF.js internals. If an
 // Obsidian update breaks this, it breaks here -- one file, typed surface, loud
 // failure (throws with a clear message) rather than a silent wrong-position
@@ -36,6 +37,9 @@ export interface PdfNoteLayer {
 	layer: HTMLElement;
 	viewportHeight?: number;
 	viewportWidth?: number;
+	annotationLayerReady?: boolean;
+	projectedWidth?: number;
+	projectedHeight?: number;
 	/** Map marker page fractions through the native viewport, including rotation. */
 	toPdfPoint?(position: { x: number; y: number }): { x: number; y: number };
 	fromPdfPoint?(position: { x: number; y: number }): { x: number; y: number };
@@ -106,10 +110,12 @@ export interface ActivePdfView {
 	 * annotations/text without re-parsing the file (and without bundling our own
 	 * copy of pdf.js). */
 	getPdfJsDocument(): unknown;
+	getRenderDocumentIdentity?(): unknown;
+	canRefreshOverlayView?(): boolean;
 	/** Scrolls the viewer to the given 1-based page number. */
 	goToPage(pageNumber: number): void;
 	/** Scrolls to a specific annotation on a 1-based page when supported, falling back to page navigation. */
-	goToAnnotation?(pageNumber: number, annotationId: string | null): void;
+	goToAnnotation?(pageNumber: number, annotationId: string | null, point?: { x: number; y: number }): void;
 	/** The 1-based page the viewer is currently showing, or 0 if it can't be
 	 * read. Captured before a write so the reading position survives Obsidian's
 	 * full view reload -- see preserve-reading-position.ts. */
@@ -139,7 +145,7 @@ export interface ActivePdfView {
 	 * PDF annotations in place. Unsupported versions use the normal reload path. */
 	/** Arm the file-change guard immediately before a plugin-owned write. */
 	previewPdfUpdate(bytes: Uint8Array, pageIndexes: number[], onReady?: () => void): PdfUpdatePreview;
-	prepareInPlacePdfWrite(bytes: Uint8Array, outputFingerprint?: string): Promise<InPlacePdfWriteToken | null>;
+	prepareInPlacePdfWrite(bytes: Uint8Array, outputFingerprint?: string, expectedMtime?: number): Promise<InPlacePdfWriteToken | null>;
 	/** Refresh changed page images and annotation layers while retaining the
 	 * existing page DOM and reading position. */
 	refreshAnnotationsInPlace(
@@ -153,7 +159,7 @@ export interface ActivePdfView {
 	refreshViewFromMemoryBytes?(
 		bytes: Uint8Array,
 		pageIndexes: number[],
-		options?: { skipCanvas?: boolean },
+		options?: { skipCanvas?: boolean; isCurrent?(): boolean },
 	): Promise<InPlaceRefreshResult>;
 	/** Mark an in-place write as complete when the view was already visually refreshed. */
 	acknowledgeInPlacePdfWrite?(token: InPlacePdfWriteToken): boolean;
@@ -162,6 +168,7 @@ export interface ActivePdfView {
 		onPageRendered: (pageIndex: number) => void,
 		onScaleChanging?: () => void,
 	): (() => void) | null;
+	watchCanvasBudget?(): (() => void) | undefined;
 	cancelInPlacePdfWrite(token: InPlacePdfWriteToken): void;
 	/** Full reload for compatibility fallback after an in-place refresh fails. */
 	forceReload(): Promise<void>;
@@ -207,9 +214,12 @@ interface PdfJsPdfViewer {
 	getPageView: (pageIndex: number) => (PdfJsPageView & PdfPageConsumers) | undefined;
 	pdfDocument?: PdfJsDocumentLike;
 	currentPageNumber: number;
+	scrollPageIntoView?(options: { pageNumber: number; destArray: unknown[]; ignoreDestinationZoom: boolean }): void;
 	currentScaleValue?: string;
 	pagesCount?: number;
 	forceRendering?: () => boolean;
+	getCachedPageViews?(): Iterable<BudgetedPageView>;
+	_getVisiblePages?(): { ids?: ReadonlySet<number> };
 	findController?: { _pdfDocument?: PdfJsDocumentLike | null } | null;
 }
 
@@ -269,6 +279,8 @@ interface InPlaceWriteExpectation {
 	fingerprint: string;
 	startedAt: number;
 	writePending: boolean;
+	expectedByteLength: number;
+	expectedMtime?: number;
 }
 
 interface InPlacePdfViewState {
@@ -523,6 +535,10 @@ function installInPlaceReloadGuard(view: RawPdfView, app: App): InPlacePdfViewSt
 			this.file === file && activeState.reloadGeneration === generation;
 		const isExpectationCurrent = () => isCurrent() &&
 			activeState.latestWriteId === expectation.writeId && activeState.latestExpectation === expectation;
+		const stat = file.stat;
+		// Session writes supply the exact timestamp passed to modifyBinary.
+		if (expectation.expectedMtime !== undefined && stat?.size === expectation.expectedByteLength &&
+			stat.mtime === expectation.expectedMtime) return;
 		return (async () => {
 			let currentFingerprint: string | null = null;
 			try {
@@ -1001,10 +1017,9 @@ function buildPdfView(leaf: WorkspaceLeaf, app: App): ActivePdfView | null {
 				if (!isCurrent() || !Number.isInteger(pageIndex) || pageIndex < 0) return;
 				try {
 					const page = getLivePdfViewer(view).getPageView(pageIndex);
-					const layer = page?.annotationLayer?.div;
+					const layer = page?.annotationLayer?.div ?? page?.div;
 					const annotations = page?.annotationLayer?.annotationLayer;
-					if (!layer || !annotations || typeof annotations.getAnnotation !== 'function' ||
-						!view.containerEl.contains(layer)) return;
+					if (!layer || !page || !view.containerEl.contains(layer)) return;
 					const markerViewport: (PdfViewportLike & {
 						width?: number; height?: number; rotation?: number; convertToViewportPoint?: (x: number, y: number) => number[];
 					}) | undefined = page.viewport;
@@ -1016,6 +1031,9 @@ function buildPdfView(leaf: WorkspaceLeaf, app: App): ActivePdfView | null {
 						layer,
 						viewportHeight: quarterTurn ? markerViewport?.width : markerViewport?.height,
 						viewportWidth: quarterTurn ? markerViewport?.height : markerViewport?.width,
+						annotationLayerReady: layer === page.annotationLayer?.div,
+						projectedWidth: markerViewport?.width,
+						projectedHeight: markerViewport?.height,
 						...(markerViewport?.width && markerViewport.height && markerViewport.convertToViewportPoint ? {
 							toPdfPoint: (position: { x: number; y: number }) => {
 								const point = markerViewport.convertToPdfPoint(position.x * markerViewport.width!, position.y * markerViewport.height!);
@@ -1028,7 +1046,7 @@ function buildPdfView(leaf: WorkspaceLeaf, app: App): ActivePdfView | null {
 						} : {}),
 						readAnnotation: (id) => {
 							if (!isCurrent() || page.annotationLayer?.annotationLayer !== annotations) return null;
-							return annotations.getAnnotation?.(id)?.data ?? null;
+							return annotations?.getAnnotation?.(id)?.data ?? null;
 						},
 					});
 				} catch {
@@ -1056,6 +1074,7 @@ function buildPdfView(leaf: WorkspaceLeaf, app: App): ActivePdfView | null {
 			};
 			if (typeof bus?._on === 'function' && typeof bus._off === 'function') {
 				bus._on('annotationlayerrendered', onRendered);
+				bus._on('pagerendered', onRendered);
 				bus._on('scalechanging', onScaleChanging);
 			}
 			const refresh = (pageIndexes?: readonly number[]) => {
@@ -1084,6 +1103,7 @@ function buildPdfView(leaf: WorkspaceLeaf, app: App): ActivePdfView | null {
 					pendingPages.clear();
 					if (typeof bus?._off === 'function') {
 						bus._off('annotationlayerrendered', onRendered);
+						bus._off('pagerendered', onRendered);
 						bus._off('scalechanging', onScaleChanging);
 					}
 				},
@@ -1170,6 +1190,9 @@ function buildPdfView(leaf: WorkspaceLeaf, app: App): ActivePdfView | null {
 			return typeof pageView.renderingState !== 'number' || pageView.renderingState === 3;
 		},
 
+		getRenderDocumentIdentity: () => getLivePdfViewer(view).pdfDocument,
+		canRefreshOverlayView: () => canRefreshInPlace(view),
+
 		getPdfJsDocument(): unknown {
 			const pdfDocument = getInPlaceState()?.currentDocument ?? pdfViewer.pdfDocument;
 			if (!pdfDocument || typeof pdfDocument.getPage !== 'function') {
@@ -1182,7 +1205,11 @@ function buildPdfView(leaf: WorkspaceLeaf, app: App): ActivePdfView | null {
 			pdfViewer.currentPageNumber = pageNumber;
 		},
 
-		goToAnnotation(pageNumber: number, annotationId: string | null): void {
+		goToAnnotation(pageNumber: number, annotationId: string | null, point?: { x: number; y: number }): void {
+			if (point && pdfViewer.scrollPageIntoView) {
+				pdfViewer.scrollPageIntoView({ pageNumber, destArray: [null, { name: 'XYZ' }, point.x, point.y, null], ignoreDestinationZoom: true });
+				return;
+			}
 			pdfViewer.currentPageNumber = pageNumber;
 			if (!annotationId) return;
 			const child = view.viewer?.child;
@@ -1286,7 +1313,7 @@ function buildPdfView(leaf: WorkspaceLeaf, app: App): ActivePdfView | null {
 			return preview;
 		},
 
-		async prepareInPlacePdfWrite(bytes: Uint8Array, outputFingerprint?: string): Promise<InPlacePdfWriteToken | null> {
+		async prepareInPlacePdfWrite(bytes: Uint8Array, outputFingerprint?: string, expectedMtime?: number): Promise<InPlacePdfWriteToken | null> {
 			if (!canRefreshInPlace(view)) {
 				console.warn('Inscribe PDF: this viewer does not expose the required in-place refresh APIs.');
 				return null;
@@ -1301,7 +1328,10 @@ function buildPdfView(leaf: WorkspaceLeaf, app: App): ActivePdfView | null {
 				if (state.disposed || inPlacePdfViewStates.get(view) !== state ||
 					state.reloadGeneration !== generation || state.writeRequestId !== requestId || view.file !== file) return null;
 				state.latestWriteId = writeId;
-				state.latestExpectation = { writeId, fingerprint, startedAt: Date.now(), writePending: true };
+				state.latestExpectation = {
+					writeId, fingerprint, startedAt: Date.now(), writePending: true,
+					expectedByteLength: bytes.byteLength, expectedMtime,
+				};
 				return { fingerprint, generation, writeId };
 			} catch (error) {
 				console.warn('Inscribe PDF: could not prepare an in-place PDF update', error);
@@ -1342,7 +1372,7 @@ function buildPdfView(leaf: WorkspaceLeaf, app: App): ActivePdfView | null {
 		async refreshViewFromMemoryBytes(
 			bytes: Uint8Array,
 			pageIndexes: number[],
-			options?: { skipCanvas?: boolean },
+			options?: { skipCanvas?: boolean; isCurrent?(): boolean },
 		): Promise<InPlaceRefreshResult> {
 			if (!canRefreshInPlace(view)) return 'unavailable';
 			const state = installInPlaceReloadGuard(view, app);
@@ -1357,7 +1387,7 @@ function buildPdfView(leaf: WorkspaceLeaf, app: App): ActivePdfView | null {
 				skipCanvas: options?.skipCanvas,
 				isCurrent: () => !state.disposed && inPlacePdfViewStates.get(view) === state &&
 					state.reloadGeneration === generation && view.file === file &&
-					state.memoryRefreshId === refreshId,
+					state.memoryRefreshId === refreshId && (options?.isCurrent?.() ?? true),
 			});
 		},
 
@@ -1398,6 +1428,41 @@ function buildPdfView(leaf: WorkspaceLeaf, app: App): ActivePdfView | null {
 			return () => {
 				bus._off('pagerendered', handleRendered);
 				bus._off('scalechanging', handleScaleChanging);
+			};
+		},
+
+		watchCanvasBudget() {
+			const bus = view.viewer?.child?.pdfViewer?.eventBus;
+			if (!bus?._on || !bus._off || !pdfViewer.getCachedPageViews || !pdfViewer._getVisiblePages) return undefined;
+			const win = view.containerEl.ownerDocument.defaultView;
+			if (!win) return undefined;
+			let timer = 0;
+			const schedule = () => {
+				if (timer) return;
+				timer = win.setTimeout(() => {
+					timer = 0;
+					try {
+						if (view.file !== file || getLivePdfViewer(view) !== pdfViewer) return;
+						const visible = pdfViewer._getVisiblePages?.().ids;
+						const pages = pdfViewer.getCachedPageViews?.();
+						if (visible && pages) enforcePdfCanvasBudget(pages, visible);
+					} catch { /* Leave the native cache alone when this viewer is closing or unsupported. */ }
+				}, 200);
+			};
+			const onScale = () => {
+				win.clearTimeout(timer);
+				timer = 0;
+				schedule();
+			};
+			bus._on('pagerendered', schedule);
+			bus._on('updateviewarea', schedule);
+			bus._on('scalechanging', onScale);
+			schedule();
+			return () => {
+				win.clearTimeout(timer);
+				bus._off('pagerendered', schedule);
+				bus._off('updateviewarea', schedule);
+				bus._off('scalechanging', onScale);
 			};
 		},
 

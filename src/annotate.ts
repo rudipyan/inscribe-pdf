@@ -1460,6 +1460,43 @@ function buildHighlightIndexFromDocument(pdfDoc: PDFDocument, sourceFingerprint:
 	return index;
 }
 
+export interface SessionPageNote {
+	id: string;
+	note: string;
+	subtype: 'Highlight' | 'Text';
+	rect: [number, number, number, number];
+	color?: number[];
+}
+
+export function getSessionPageNotes(pdfDoc: PDFDocument, pageIndex: number): SessionPageNote[] {
+	const page = pdfDoc.getPage(pageIndex);
+	const annots = safeDictionaryArray(page.node, PDFName.of('Annots'));
+	const notes: SessionPageNote[] = [];
+	for (const ref of annots?.asArray() ?? []) {
+		if (!(ref instanceof PDFRef)) continue;
+		const dict = safeContextDict(pdfDoc.context, ref);
+		if (!dict) continue;
+		const subtype = dict.get(PDFName.of('Subtype'))?.toString();
+		if (subtype !== '/Highlight' && subtype !== '/Text') continue;
+		const note = readNote(dict);
+		const rect = safeDictionaryArray(dict, PDFName.of('Rect'));
+		const coords = rect && numbersOf(rect);
+		if (!note?.trim() || coords?.length !== 4) continue;
+		const rgb = readRgbColor(pdfDoc.context, dict);
+		notes.push({
+			id: `${ref.objectNumber}R${ref.generationNumber || ''}`,
+			note, subtype: subtype === '/Highlight' ? 'Highlight' : 'Text',
+			rect: [coords[0]!, coords[1]!, coords[2]!, coords[3]!],
+			color: rgb ? [rgb.r * 255, rgb.g * 255, rgb.b * 255] : undefined,
+		});
+	}
+	return notes;
+}
+
+export function indexHighlightPageFromDoc(pdfDoc: PDFDocument, pageIndex: number, fingerprint: string): IndexedHighlight[] {
+	return buildPageHighlights(pdfDoc.context, pdfDoc.getPage(pageIndex), pageIndex, fingerprint);
+}
+
 export function buildHighlightIndexFromDoc(pdfDoc: PDFDocument, sourceFingerprint: string): HighlightIndex {
 	return buildHighlightIndexFromDocument(pdfDoc, sourceFingerprint);
 }
@@ -1500,6 +1537,23 @@ function pointInPolygon(point: PdfPoint, polygon: QuadPolygon): boolean {
 		if (crosses) inside = !inside;
 	}
 	return inside;
+}
+
+const highlightsById = new WeakMap<IndexedHighlight[], Map<string, IndexedHighlight>>();
+
+export function findHighlightInIndexById(index: HighlightIndex, pageIndex: number, id: string, point?: PdfPoint): HighlightInfo | null {
+	const entries = index.get(pageIndex);
+	if (!entries) return null;
+	let byId = highlightsById.get(entries);
+	if (!byId) {
+		byId = new Map();
+		for (const entry of entries) {
+			if (entry.target) byId.set(`${entry.target.objectNumber}R${entry.target.generationNumber || ''}`, entry);
+		}
+		highlightsById.set(entries, byId);
+	}
+	const match = byId.get(id);
+	return match && (!point || match.geometry.polygons.some((polygon) => pointInPolygon(point, polygon))) ? indexedInfo(match) : null;
 }
 
 /** All actual highlight polygons at a point, ordered by painted area and then

@@ -4,9 +4,19 @@ vi.mock('obsidian', () => {
  return { Plugin: Base, Component: Base, Modal: Base, FileView: Base, PluginSettingTab: Base, Setting: Base, Scope: Base, TFile: Base, Notice: vi.fn(), Platform: { isIosApp: true }, setIcon: vi.fn(), setTooltip: vi.fn() };
 });
 vi.mock('../src/ui/selection-overlay', async importOriginal => ({ ...await importOriginal<typeof import('../src/ui/selection-overlay')>(), createSelectionOverlay: vi.fn(() => ({ update: vi.fn(), destroy: vi.fn() })) }));
+vi.mock('../src/ui/icon-popup', async importOriginal => ({
+ ...await importOriginal<typeof import('../src/ui/icon-popup')>(),
+ showIconPopup: vi.fn((doc: Document, _pos: unknown, buttons: unknown[], options?: { onDismiss?: () => void }) => ({
+  el: { ownerDocument: doc, contains: () => false },
+  reposition: vi.fn(),
+  hide: vi.fn(() => options?.onDismiss?.()),
+  buttons,
+ })),
+}));
 vi.mock('../src/obsidian-pdf-internals', async importOriginal => ({ ...await importOriginal<typeof import('../src/obsidian-pdf-internals')>(), getActivePdfView: vi.fn(() => null) }));
 import { getActivePdfView } from '../src/obsidian-pdf-internals';
 import StudyPdf from '../src/main';
+import { showIconPopup } from '../src/ui/icon-popup';
 import { createSelectionOverlay } from '../src/ui/selection-overlay';
 
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.clearAllMocks(); });
@@ -31,6 +41,7 @@ function fixture() {
  plugin.selectionAtPress = { anchorNode: anchor, anchorOffset: 1, focusNode: focus, focusOffset: 3, text: 'Sel' };
  plugin.lastPdfClick = { capture }; plugin.annotationToolbars.set(right, { highlighting: true, colorId: plugin.settings.colors[0]!.id });
  plugin.trySelectionContext = vi.fn(() => selection.isCollapsed ? null : ctx);
+ plugin.showSelectionActions = vi.fn();
  plugin.paintSelectionOverlay = vi.fn(); plugin.isCapturedPdfCurrent = vi.fn(() => true);
  plugin.performHighlight = vi.fn(async () => { selection.isCollapsed = true; });
  const fire = (name: string, event: any = {}, target: unknown = doc) => listeners.get(target)!.get(name)!(event);
@@ -54,12 +65,11 @@ it.each(['Select', 'unchanged', 'stale', 'multitouch'])('does not commit a %s na
  await f.release(); await vi.runAllTimersAsync(); expect(f.plugin.performHighlight).not.toHaveBeenCalled();
 });
 
-it.each(['Select mode', 'no commit request', 'unchanged endpoints'])('keeps a shallow native selection without full capture for %s', async reason => {
+it.each(['no commit request', 'unchanged endpoints'])('keeps a shallow native selection without full capture for %s', async reason => {
  const f = fixture();
  f.plugin.trySelectionContext = vi.fn(() => f.ctx);
  f.plugin.paintSelectionOverlay = vi.fn();
  f.selection.toString = vi.fn(() => 'Selected passage');
- if (reason === 'Select mode') f.plugin.annotationToolbars.get(f.right).highlighting = false;
  if (reason === 'no commit request') { f.plugin.selectionAtPress = null; vi.mocked(getActivePdfView).mockReturnValue(f.view as never); }
  if (reason === 'unchanged endpoints') f.plugin.selectionAtPress = {
   anchorNode: f.selection.anchorNode, anchorOffset: f.selection.anchorOffset,
@@ -260,4 +270,114 @@ it('clears the optional preview when the selected native PDF viewer is still loa
  expect(() => f.plugin.refreshSelectionOverlay()).not.toThrow();
  expect(getActivePdfView).toHaveBeenCalledOnce();
  expect(vi.mocked(createSelectionOverlay).mock.results.at(-1)!.value.update).toHaveBeenLastCalledWith([]);
+});
+
+it('shows selection actions on a completed Select-mode release without enabling continuous Highlight', async () => {
+ const f = fixture();
+ f.plugin.annotationToolbars.get(f.right).highlighting = false;
+ await f.release();
+ await vi.runAllTimersAsync();
+ expect(f.plugin.showSelectionActions).toHaveBeenCalledOnce();
+ expect(f.plugin.showSelectionActions.mock.calls[0]![0]).toBe(f.ctx);
+ expect(f.plugin.performHighlight).not.toHaveBeenCalled();
+ expect(f.plugin.annotationToolbars.get(f.right).highlighting).toBe(false);
+});
+
+it('captures both rendered pages without intervening annotation UI text', () => {
+ const f = fixture(); delete f.plugin.trySelectionContext;
+ Object.assign(f.win, { NodeFilter: { SHOW_TEXT: 4 }, Range: { START_TO_START: 0, END_TO_END: 2 } });
+ const first = { nodeType: 3, data: 'First passage', parentElement: null as any };
+ const second = { nodeType: 3, data: 'Second passage', parentElement: null as any };
+ const layers = [first, second].map((node) => {
+  const layer = { matches: () => true, contains: (value: unknown) => value === node || value === layer, getBoundingClientRect: () => ({ left: 0, top: 0 }) };
+  node.parentElement = { closest: () => layer };
+  return layer;
+ });
+ Object.assign(f.view, {
+  getPageElement: (index: number) => layers[index],
+  findPageIndexForNode: (node: unknown) => node === first || node === layers[0] ? 0 : node === second || node === layers[1] ? 1 : null,
+  getPageViewport: () => ({ convertToPdfPoint: (x: number, y: number) => [x, y] }),
+ });
+ const host = {};
+ Object.assign(f.view.containerEl, { contains: (node: unknown) => node === first || node === second || node === host });
+ Object.assign(f.doc, {
+  createTreeWalker(layer: unknown) {
+   return { currentNode: null, nextNode() {
+    if (this.currentNode) return null;
+    const next = layer === layers[0] ? first : second;
+    Object.assign(this, { currentNode: next });
+    return next;
+   } };
+  },
+  createRange() {
+   let text = '';
+   return {
+    selectNodeContents(node: unknown) { text = node === first || node === layers[0] ? first.data : second.data; },
+    setStart(_node: unknown, offset: number) { text = text.slice(offset); },
+    setEnd(_node: unknown, offset: number) { text = text.slice(0, offset); },
+    getClientRects: () => [{ left: 10, top: 10, right: 50, bottom: 20, width: 40, height: 10 }],
+    toString: () => text,
+   };
+  },
+ });
+ const range = {
+  startContainer: first, startOffset: 6, endContainer: second, endOffset: 6, commonAncestorContainer: host,
+  intersectsNode: () => true, compareBoundaryPoints: (how: number) => how === 0 ? 1 : -1,
+  toString: () => 'passage Native note popup text Second',
+ };
+ Object.assign(f.selection, { anchorNode: first, focusNode: second, getRangeAt: () => range, toString: range.toString });
+ const capture = f.plugin.trySelectionContext(f.view);
+ expect(capture?.text).toBe('passage Second');
+ expect(capture?.segments.map(({ pageIndex, text }: { pageIndex: number; text: string }) => [pageIndex, text]))
+  .toEqual([[0, 'passage'], [1, 'Second']]);
+});
+
+it('keeps floating selection actions working when iOS collapses the selection on button press, while rejecting replaced selections', async () => {
+ const f = fixture();
+ delete f.plugin.showSelectionActions;
+ delete f.plugin.hideActiveMenu;
+ const writeText = vi.fn(async () => {});
+ Object.assign(f.win, { navigator: { clipboard: { writeText } } });
+ const rect = { left: 10, top: 20, right: 60, bottom: 32, width: 50, height: 12 };
+ Object.assign(f.range, {
+  startOffset: 1,
+  endOffset: 12,
+  getClientRects: vi.fn(() => [rect]),
+  cloneRange: () => ({ ...f.range }),
+ });
+ f.plugin.openAnnotationNote = vi.fn();
+ f.plugin.refreshSelectionOverlay = vi.fn();
+ const target = { pageIndex: 0, objectNumber: 7, generationNumber: 0 };
+ f.plugin.performHighlight = vi.fn(async () => target);
+
+ // 1. Color click succeeds even after WKWebView collapses window.getSelection() on touchstart.
+ f.plugin.showSelectionActions(f.ctx, { r: 1, g: 1, b: 0 });
+ const buttons1 = vi.mocked(showIconPopup).mock.calls.at(-1)![2] as { type: string; label?: string; onClick: () => void }[];
+ f.selection.isCollapsed = true;
+ buttons1[0]!.onClick();
+ expect(f.plugin.performHighlight).toHaveBeenCalledTimes(1);
+
+ // 2. Add note and Copy also succeed when selection collapsed on button press.
+ f.plugin.showSelectionActions(f.ctx, { r: 1, g: 1, b: 0 });
+ const buttons2 = vi.mocked(showIconPopup).mock.calls.at(-1)![2] as { type: string; label?: string; onClick: () => void }[];
+ f.selection.isCollapsed = true;
+ buttons2.find((b) => b.label === 'Add note')!.onClick();
+ await Promise.resolve();
+ expect(f.plugin.performHighlight).toHaveBeenCalledTimes(2);
+ expect(f.plugin.openAnnotationNote).toHaveBeenCalledOnce();
+
+ f.plugin.showSelectionActions(f.ctx, { r: 1, g: 1, b: 0 });
+ const buttons3 = vi.mocked(showIconPopup).mock.calls.at(-1)![2] as { type: string; label?: string; onClick: () => void }[];
+ f.selection.isCollapsed = true;
+ buttons3.find((b) => b.label === 'Copy')!.onClick();
+ expect(writeText).toHaveBeenCalledWith('Selected passage');
+ expect(f.plugin.refreshSelectionOverlay).toHaveBeenCalledOnce();
+
+ // 3. If a different non-collapsed selection replaced the original range, reject click.
+ f.selection.isCollapsed = false;
+ f.plugin.showSelectionActions(f.ctx, { r: 1, g: 1, b: 0 });
+ const buttons4 = vi.mocked(showIconPopup).mock.calls.at(-1)![2] as { type: string; label?: string; onClick: () => void }[];
+ Object.assign(f.range, { startOffset: 4 });
+ buttons4[0]!.onClick();
+ expect(f.plugin.performHighlight).toHaveBeenCalledTimes(2);
 });

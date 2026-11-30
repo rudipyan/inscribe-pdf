@@ -105,3 +105,45 @@ describe('PDF mutation final byte check', () => {
 		expect(f.modifyBinary).not.toHaveBeenCalled();
 	});
 });
+
+describe('session disk writes', () => {
+	function context() {
+		return {
+			fingerprint: 'verified', pagesToRefresh: [], flushRevision: 1, alreadyVisuallyRefreshed: true,
+			isRevisionCurrent: () => true, isDiskStatCurrent: vi.fn(() => true), markOwnWriteStarted: vi.fn(),
+		};
+	}
+
+	it('writes canonical bytes and acknowledges an overlay-only flush without opening PDF.js', async () => {
+		const f = setup();
+		const acknowledge = vi.fn(() => true);
+		Object.assign(f.view, { acknowledgeInPlacePdfWrite: acknowledge });
+		const write = context();
+		await f.plugin.writeSessionBytesToDisk(f.file, new Uint8Array([2]), write);
+		const mtime = write.markOwnWriteStarted.mock.calls[0]?.[0];
+		expect(f.modifyBinary).toHaveBeenCalledExactlyOnceWith(f.file, expect.any(ArrayBuffer), { mtime });
+		expect(f.view.prepareInPlacePdfWrite).toHaveBeenCalledWith(new Uint8Array([2]), 'verified', mtime);
+		expect(acknowledge).toHaveBeenCalledExactlyOnceWith(f.token);
+		expect(f.view.refreshAnnotationsInPlace).not.toHaveBeenCalled();
+		expect(f.readBinary).not.toHaveBeenCalled();
+	});
+
+	it('passes only the view projection to PDF.js on a baked-highlight refresh', async () => {
+		const f = setup();
+		const visualBytes = new Uint8Array([3]);
+		await f.plugin.writeSessionBytesToDisk(f.file, new Uint8Array([2]), {
+			...context(), pagesToRefresh: [0], alreadyVisuallyRefreshed: false, visualBytes,
+		});
+		expect(f.stored()).toEqual(new Uint8Array([2]));
+		expect(f.view.refreshAnnotationsInPlace).toHaveBeenCalledExactlyOnceWith(visualBytes, [0], f.token);
+	});
+
+	it('does not overwrite a file that changed while arming the reload guard', async () => {
+		const f = setup();
+		const write = context();
+		write.isDiskStatCurrent.mockReturnValueOnce(false);
+		await expect(f.plugin.writeSessionBytesToDisk(f.file, new Uint8Array([2]), write)).rejects.toThrow(/changed/);
+		expect(f.modifyBinary).not.toHaveBeenCalled();
+		expect(f.view.cancelInPlacePdfWrite).toHaveBeenCalledWith(f.token);
+	});
+});

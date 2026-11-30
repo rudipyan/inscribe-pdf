@@ -106,7 +106,9 @@ describe('PendingHighlightOverlay', () => {
 		const h = makeHost(false);
 		const overlay = new PendingHighlightOverlay(h.host);
 
-		overlay.sync([entry('10:0', 1), entry('11:0', 2, 'rgb(0, 128, 255)')]);
+		const first = entry('10:0', 1);
+		const second = entry('11:0', 2, 'rgb(0, 128, 255)');
+		overlay.sync([first, second]);
 		const svgs = h.page0.children.filter((c) => c.tagName === 'svg');
 		expect(svgs).toHaveLength(1);
 		const svg = svgs[0]!;
@@ -117,13 +119,15 @@ describe('PendingHighlightOverlay', () => {
 		expect(svg.children[0]!.getAttribute('points')).toBe('10,680 110,680 110,700 10,700');
 		expect(svg.children[1]!.getAttribute('fill')).toBe('rgb(0, 128, 255)');
 
-		// Clearing up to revision 1 leaves revision 2 intact
-		overlay.clearUpToRevision([0], 1);
+		const polygon = svg.children[1];
+		overlay.sync([first, second]);
+		expect(svg.children[1]).toBe(polygon);
+
+		overlay.sync([second]);
 		expect(h.page0.children.filter((c) => c.tagName === 'svg')[0]!.children).toHaveLength(1);
 		expect(h.page0.children.filter((c) => c.tagName === 'svg')[0]!.children[0]!.getAttribute('fill')).toBe('rgb(0, 128, 255)');
 
-		// Clearing up to revision 2 removes the SVG cleanly
-		overlay.clearUpToRevision([0], 2);
+		overlay.sync([]);
 		expect(h.page0.children.filter((c) => c.tagName === 'svg')).toHaveLength(0);
 
 		overlay.dispose();
