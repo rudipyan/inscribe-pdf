@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 vi.mock('obsidian', () => ({ Scope: class {}, setIcon: vi.fn(), setTooltip: vi.fn() }));
 import { showIconPopup } from '../src/ui/icon-popup';
-import { showColorPaletteModal, type CandidateChoice } from '../src/ui/color-palette-modal';
+import { bindHighlightCopyPress, showColorPaletteModal, type CandidateChoice } from '../src/ui/color-palette-modal';
 
 type Options = { cls?: string; text?: string };
 class Element extends EventTarget {
@@ -124,7 +124,7 @@ describe('compact annotation actions', () => {
 		const copy = f.nodes.find(node => node.getAttribute('aria-label')?.startsWith('Copy highlighted text for highlight 2 of 2'))!;
 		expect(copy.textContent).toBe('');
 		copy.click();
-		expect(f.actions.onCopy).toHaveBeenCalledExactlyOnceWith(second);
+		expect(f.actions.onCopy).toHaveBeenCalledExactlyOnceWith(second, false);
 		f.popup.hide();
 	});
 	it('offers copy for an imported highlight with text quads and no saved quote', () => {
@@ -133,7 +133,7 @@ describe('compact annotation actions', () => {
 		const copy = f.nodes.find(node => node.getAttribute('aria-label')?.startsWith('Copy highlighted text for '))!;
 		expect(copy.disabled).toBe(false);
 		copy.click();
-		expect(f.actions.onCopy).toHaveBeenCalledExactlyOnceWith(imported);
+		expect(f.actions.onCopy).toHaveBeenCalledExactlyOnceWith(imported, false);
 		f.popup.hide();
 	});
 	it('keeps note editing available but disables unsupported recoloring', () => {
@@ -182,4 +182,20 @@ describe('compact annotation actions', () => {
 		f.doc.dispatchEvent(later);
 		expect(later.defaultPrevented).toBe(false);
 	});
+});
+
+it('copies once per press and ignores a drag or cancelled hold', () => {
+	const button = new EventTarget();
+	const copy = vi.fn();
+	bindHighlightCopyPress(button as HTMLButtonElement, copy);
+	const send = (type: string, time: number, x = 0) => {
+		const event = Object.assign(new Event(type), { pointerId: 1, isPrimary: true, button: 0, clientX: x, clientY: 0, detail: 1 });
+		Object.defineProperty(event, 'timeStamp', { value: time });
+		button.dispatchEvent(event);
+	};
+	send('pointerdown', 0); send('pointerup', 100); send('click', 101);
+	send('pointerdown', 200); send('pointerup', 750); send('click', 751);
+	send('pointerdown', 800); send('pointermove', 850, 20); send('pointerup', 1400); send('click', 1401);
+	send('pointerdown', 1450); send('pointercancel', 1500); send('pointerup', 2100); send('click', 2101);
+	expect(copy.mock.calls).toEqual([[false], [true]]);
 });

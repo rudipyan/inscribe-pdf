@@ -8,6 +8,7 @@ export interface HighlightColorOption {
 }
 
 export interface PdfHighlighterSettings {
+	pencilHoldUndo?: boolean;
 	colors: HighlightColorOption[];
 	defaultColorId: string;
 }

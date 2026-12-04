@@ -13,11 +13,11 @@ vi.mock('../src/obsidian-pdf-internals', async (importOriginal) => ({
 
 import { getAllPdfViews } from '../src/obsidian-pdf-internals';
 import StudyPdf from '../src/main';
-import { beginPencilTextSelection, extendPencilTextSelection, selectPdfWordAtPoint } from '../src/pencil-gesture';
+import { beginPencilTextSelection, clearPencilTextSelection, extendPencilTextSelection, selectPdfWordAtPoint } from '../src/pencil-gesture';
 
 afterEach(() => vi.restoreAllMocks());
 
-function fixture(initialX = 1, initialOffset = 1, initialY = 0) {
+function fixture(initialX = 1, initialOffset = 1, initialY = 0, detachedPreview = false) {
 	const containedNodes = new Set<unknown>();
 	type Rect = { left: number; right: number; top: number; bottom: number; width: number; height: number };
 	const textRects = new Map<Node, Rect[]>();
@@ -59,6 +59,8 @@ function fixture(initialX = 1, initialOffset = 1, initialY = 0) {
 				get endContainer() { return endContainer; },
 				get startOffset() { return startOffset; },
 				get endOffset() { return endOffset; },
+				get collapsed() { return startContainer === endContainer && startOffset === endOffset; },
+				toString: () => startContainer === endContainer ? (startContainer?.textContent ?? '').slice(startOffset, endOffset) : '',
 				setStart: vi.fn((node: Node, offset: number) => { startContainer = node; endContainer ??= node; startOffset = offset; endOffset = offset; }),
 				setEnd: vi.fn((node: Node, offset: number) => { endContainer = node; endOffset = offset; }),
 				collapse: vi.fn((toStart: boolean) => {
@@ -117,6 +119,11 @@ function fixture(initialX = 1, initialOffset = 1, initialY = 0) {
 		if (nested) parent.parentElement = makeParent() as unknown as Element;
 		const node = {
 			nodeType: 3,
+			DOCUMENT_POSITION_PRECEDING: 2,
+			compareDocumentPosition(other: Node) {
+				const nodes = [...textRects.keys()];
+				return nodes.indexOf(other) < nodes.indexOf(this as unknown as Node) ? 2 : 4;
+			},
 			data,
 			textContent: data,
 			parentElement: parent as unknown as Element,
@@ -169,7 +176,7 @@ function fixture(initialX = 1, initialOffset = 1, initialY = 0) {
 			this.rangeCount = 1;
 		}),
 	};
-	const state = beginPencilTextSelection(document, textLayer as unknown as HTMLElement, 0, initialX, initialY)!;
+	const state = beginPencilTextSelection(document, textLayer as unknown as HTMLElement, 0, initialX, initialY, detachedPreview)!;
 	const plugin = new StudyPdf() as any;
 	plugin.applyPencilSelectionColor = vi.fn();
 	plugin.refreshSelectionOverlay = vi.fn();
@@ -203,6 +210,57 @@ describe('PDF word selection on right-click', () => {
 });
 
 describe('Pencil text-selection updates', () => {
+	it('tracks a highlight across the anchor in either direction without reading or changing the native selection', () => {
+		const f = fixture(7, 4, 5, true);
+		const selectionRead = vi.spyOn(f.document.defaultView!, 'getSelection');
+		const range = f.state.previewRange;
+		expect(range?.collapsed).toBe(true);
+		expect(extendPencilTextSelection(f.state, 11, 5)).toBe(true);
+		expect(range?.toString()).toBe(' n');
+		expect(extendPencilTextSelection(f.state, 11, 5)).toBe(false);
+		expect(extendPencilTextSelection(f.state, 1, 5)).toBe(true);
+		expect(range?.toString()).toBe('ord');
+		f.setCaretOffset(2, 4);
+		expect(extendPencilTextSelection(f.state, 2, 5)).toBe(true);
+		expect(range?.collapsed).toBe(true);
+		expect(f.state.hasRange).toBe(false);
+		expect(selectionRead).not.toHaveBeenCalled();
+		expect(f.selection.rangeCount).toBe(0);
+	});
+
+	it('orders a backward cross-node highlight, keeps it across a page gap, and clears it if its endpoint disappears', () => {
+		const f = fixture();
+		const second = f.addTextNode('later text', { left: 22, right: 42, top: 0, bottom: 10, width: 20, height: 10 });
+		f.setCaretPoint(25, second, 2);
+		const state = beginPencilTextSelection(f.document, f.textLayer as unknown as HTMLElement, 0, 25, 5, true)!;
+		expect(extendPencilTextSelection(state, 5, 5)).toBe(true);
+		const range = state.previewRange;
+		expect(range?.startContainer).toBe(f.text);
+		expect(range?.startOffset).toBe(2);
+		expect(range?.endContainer).toBe(second);
+		expect(range?.endOffset).toBe(2);
+		expect(extendPencilTextSelection(state, 105, 5, null)).toBe(false);
+		expect(state.hasRange).toBe(true);
+		Object.assign(f.text, { isConnected: false });
+		expect(extendPencilTextSelection(state, 105, 5, null)).toBe(true);
+		expect(state.hasRange).toBe(false);
+		expect(range?.collapsed).toBe(true);
+	});
+
+	it('clears a detached preview in blank space and on cancellation while preserving a native selection', () => {
+		const f = fixture(1, 1, 5, true);
+		Object.assign(f.selection, { anchorNode: f.text, anchorOffset: 1, focusNode: f.text, focusOffset: 6, isCollapsed: false, rangeCount: 1 });
+		expect(extendPencilTextSelection(f.state, 11, 5)).toBe(true);
+		expect(extendPencilTextSelection(f.state, 98, 5)).toBe(true);
+		expect(f.state.hasRange).toBe(false);
+		expect(extendPencilTextSelection(f.state, 11, 5)).toBe(true);
+		clearPencilTextSelection(f.state);
+		expect(f.state.hasRange).toBe(false);
+		expect(f.state.previewRange?.collapsed).toBe(true);
+		expect(f.selection.removeAllRanges).not.toHaveBeenCalled();
+		expect(f.selection.rangeCount).toBe(1);
+	});
+
 	it.each([[5, 32, 0, 6], [40, 21, 9, 1]])('starts at the first word crossed from margin x=%i and stops at the lifted character', (startX, endX, anchorOffset, focusOffset) => {
 		const f = fixture();
 		const layer = f.textLayer as unknown as HTMLElement;
@@ -238,11 +296,16 @@ describe('Pencil text-selection updates', () => {
 		expect(f.selection.rangeCount).toBe(0);
 	});
 
-	it.each(['drag', 'select', 'tap', 'link', 'finger'] as const)('routes a page-background Pencil %s through the touch handlers', async (mode) => {
+	it.each(['drag', 'cancel', 'select', 'tap', 'hold', 'native-hold', 'link', 'finger'] as const)('routes a page-background Pencil %s through the touch handlers', async (mode) => {
 		const f = fixture();
+		const requestFrame = vi.fn((_callback: FrameRequestCallback) => 1);
+		Object.assign(f.document.defaultView!, { requestAnimationFrame: requestFrame, cancelAnimationFrame: vi.fn() });
+		f.plugin.selectionOverlay = { update: vi.fn() };
+		f.plugin.selectionOverlayDocument = f.document;
 		const pageSelector = 'div.page[data-page-number]';
-		const page = { nodeType: 1, closest: (selector: string) => selector === pageSelector ? page : null };
-		const target = { nodeType: 1, closest: (selector: string) => selector === pageSelector || (mode === 'link' && selector.startsWith('a, button')) ? page : null };
+		const holding = mode === 'hold' || mode === 'native-hold';
+		const page = { nodeType: 1, getAttribute: () => '1R', closest: (selector: string) => selector === pageSelector ? page : null };
+		const target = { nodeType: 1, closest: (selector: string) => selector === pageSelector || ((mode === 'link' || mode === 'native-hold') && selector.startsWith('a, button')) || (mode === 'native-hold' && selector.startsWith('.highlightAnnotation')) ? page : null };
 		const layer = Object.assign(f.textLayer, {
 			matches: (selector: string) => selector === '.textLayer',
 			closest: (selector: string) => selector === pageSelector ? page : selector === '.textLayer' ? f.textLayer : null,
@@ -266,7 +329,7 @@ describe('Pencil text-selection updates', () => {
 		f.plugin.performHighlight = vi.fn();
 		f.plugin.showSelectionActions = vi.fn();
 		const context = { capture: { file: pdfView.file }, pdfView, segments: [{ pageIndex: 0 }] };
-		f.plugin.trySelectionContext = () => context;
+		f.plugin.trySelectionContext = vi.fn(() => context);
 		f.selection.toString = () => 'word next';
 		const body = f.addTextNode('word next', { left: 20, right: 38, top: 0, bottom: 10, width: 18, height: 10 });
 		f.setCaretResolver((x) => x < 20 || x > 38
@@ -275,16 +338,75 @@ describe('Pencil text-selection updates', () => {
 		const touch = { target, identifier: 1, touchType: mode === 'finger' ? 'direct' : 'stylus', clientX: 5, clientY: 5 };
 		const start = { touches: [touch], changedTouches: [touch], cancelable: true, preventDefault: vi.fn() };
 
+		const ring = { remove: vi.fn(), setAttribute: vi.fn(), classList: { add: vi.fn() }, style: {}, append: vi.fn() };
+		if (holding) {
+			f.plugin.settings.pencilHoldUndo = true;
+			f.plugin.latestPencilHighlights.set(pdfView.file, {
+				fingerprint: 'current', pages: new Map([[0, [{ left: -100, right: 100, bottom: -100, top: 100 }]]]),
+			});
+			f.plugin.pdfSessions = { matchesHistoryFingerprint: () => true };
+			f.plugin.applyPdfHistory = vi.fn();
+			Object.assign(f.document, { createElementNS: () => ring, body: { append: vi.fn() } });
+		}
 		f.plugin.handleStylusTouchStart(f.document, start);
-		expect(start.preventDefault).not.toHaveBeenCalled();
-		expect(Boolean(f.plugin.pencilGesture)).toBe(mode === 'drag' || mode === 'select' || mode === 'tap');
-		const lift = { ...touch, clientX: mode === 'drag' || mode === 'select' ? 32 : 5 };
+		if (holding) {
+			expect(f.plugin.pencilHold).toBeTruthy();
+			f.plugin.pencilHold.started -= 751;
+			expect(f.plugin.applyPdfHistory).not.toHaveBeenCalled();
+		}
+		expect(start.preventDefault).toHaveBeenCalledTimes(holding ? 1 : 0);
+		const dragging = mode === 'drag' || mode === 'cancel' || mode === 'select';
+		expect(Boolean(f.plugin.pencilGesture)).toBe(dragging || mode === 'tap' || mode === 'hold');
+		const preview: Range | undefined = f.plugin.pencilGesture?.selection.previewRange;
+		if (dragging) {
+			const move = { ...touch, clientX: 28 };
+			f.plugin.handleStylusTouchMove(f.document, { touches: [move], changedTouches: [move], cancelable: true, preventDefault: vi.fn() });
+			expect(requestFrame).toHaveBeenCalledOnce();
+			requestFrame.mock.calls[0]![0](0);
+
+			expect(f.plugin.refreshSelectionOverlay).toHaveBeenCalledOnce();
+			expect(f.plugin.trySelectionContext).not.toHaveBeenCalled();
+			expect(f.plugin.performHighlight).not.toHaveBeenCalled();
+			if (mode === 'select') {
+				expect(preview).toBeUndefined();
+				expect(f.selection.setBaseAndExtent).toHaveBeenCalledExactlyOnceWith(body, 0, body, 4);
+			} else {
+				expect(preview?.toString()).toBe('word');
+				expect(f.selection.rangeCount).toBe(0);
+				expect(f.selection.setBaseAndExtent).not.toHaveBeenCalled();
+				expect(f.selection.extend).not.toHaveBeenCalled();
+			}
+		}
+		const lift = { ...touch, clientX: dragging ? 32 : 5 };
+		if (mode === 'cancel') {
+			f.plugin.handleStylusTouchCancel(f.document, { touches: [], changedTouches: [lift] });
+			expect(preview?.collapsed).toBe(true);
+		}
 		await f.plugin.handleStylusTouchEnd(f.document, { touches: [], changedTouches: [lift] });
 
 		expect(f.plugin.performHighlight).toHaveBeenCalledTimes(mode === 'drag' ? 1 : 0);
-		if (mode === 'tap') expect(f.plugin.scheduleSelectionUpdate).toHaveBeenCalledWith(0);
-		if (mode === 'drag') expect(f.plugin.performHighlight).toHaveBeenCalledWith(context, expect.anything());
-		if (mode === 'select') expect(f.plugin.showSelectionActions).toHaveBeenCalledWith(context, expect.anything());
+		if (holding) {
+			expect(ring.remove).toHaveBeenCalledOnce();
+			expect(f.plugin.applyPdfHistory).toHaveBeenCalledExactlyOnceWith(pdfView, 'undo', 'current');
+		}
+		if (mode === 'tap') {
+			expect(f.plugin.scheduleSelectionUpdate).toHaveBeenCalledWith(0);
+			f.plugin.showCandidatesForClick = vi.fn();
+			f.plugin.handleStylusTouchStart(f.document, start);
+			await f.plugin.handleStylusTouchEnd(f.document, { touches: [], changedTouches: [lift] });
+			expect(f.plugin.showCandidatesForClick).toHaveBeenCalledExactlyOnceWith(f.plugin.lastPdfClick, false, undefined, true);
+		}
+		if (mode === 'drag') {
+			expect(f.plugin.trySelectionContext).toHaveBeenCalledExactlyOnceWith(pdfView);
+			expect(preview?.toString()).toBe('word n');
+			expect(f.selection.setBaseAndExtent).toHaveBeenCalledExactlyOnceWith(body, 0, body, 6);
+			expect(f.plugin.performHighlight).toHaveBeenCalledWith(context, expect.anything(), true);
+		}
+		if (mode === 'cancel') expect(f.selection.setBaseAndExtent).not.toHaveBeenCalled();
+		if (mode === 'select') {
+			expect(f.selection.focusOffset).toBe(6);
+			expect(f.plugin.showSelectionActions).toHaveBeenCalledWith(context, expect.anything());
+		}
 	});
 
 	it('writes the selection once per changed character rather than once per move event', () => {

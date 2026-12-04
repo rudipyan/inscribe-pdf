@@ -1,3 +1,4 @@
+import { showHighlightEndpoints } from './ui/highlight-endpoints';
 import { Component, FileView, Menu, Notice, Platform, Plugin, TFile } from 'obsidian';
 import {
 	getActivePdfView,
@@ -33,6 +34,7 @@ import {
 	extendPencilTextSelection,
 	findRenderedTextLayer,
 	hasPencilDragDistance,
+	finishPencilTextSelection,
 	selectPdfWordAtPoint,
 	type PencilTextSelection,
 } from './pencil-gesture';
@@ -77,7 +79,7 @@ import {
 	siblingNotePath,
 } from './highlight-export';
 import { buildFlashcardBlocks, mergeFlashcardNote } from './flashcards';
-import { normalizeQuote } from './pdf-text-extraction';
+import { normalizeQuote, quadPointsToRects, type QuadRect } from './pdf-text-extraction';
 import {
 	bytesEqual,
 	capturePdfPress,
@@ -165,6 +167,7 @@ interface ActivePencilGesture {
 	pdfView: ActivePdfView;
 	pageElement: HTMLElement;
 	textLayer: HTMLElement;
+	toolbarRight: HTMLElement;
 	colorId: string;
 	highlighting: boolean;
 	colorHex: string;
@@ -513,6 +516,35 @@ export default class PdfHighlighterPlugin extends Plugin {
 	 * classified and pointercancel can invalidate its captured PDF target. */
 	private pendingPress: { x: number; y: number; at: number } | null = null;
 	private pencilGesture: ActivePencilGesture | null = null;
+	private readonly latestPencilHighlights = new WeakMap<TFile, { fingerprint: string; pages: Map<number, QuadRect[]> }>();
+	private pencilHold: { ring: SVGSVGElement; fingerprint: string; started: number } | null = null;
+
+	private clearPencilHold() {
+		this.pencilHold?.ring.remove();
+		this.pencilHold = null;
+	}
+
+	private startPencilHold(doc: Document, x: number, y: number) {
+		const click = this.lastPdfClick;
+		if (!click || this.settings.pencilHoldUndo !== true) return;
+		const latest = this.latestPencilHighlights.get(click.capture.file);
+		if (!latest || !this.pdfSessions?.matchesHistoryFingerprint(click.capture.file, latest.fingerprint)) return;
+		const { point, pageIndex } = resolveCapturedPdfPress(click);
+		if (!latest.pages.get(pageIndex)?.some(r => point.x >= r.left && point.x <= r.right && point.y >= r.bottom && point.y <= r.top)) return;
+		const ns = 'http://www.w3.org/2000/svg';
+		const ring = doc.createElementNS(ns, 'svg');
+		ring.setAttribute('viewBox', '0 0 32 32');
+		ring.classList.add('study-pdf-pencil-hold');
+		ring.style.left = (x - 16) + 'px';
+		ring.style.top = (y - 42) + 'px';
+		const circle = doc.createElementNS(ns, 'circle');
+		for (const [key, value] of Object.entries({ cx: '16', cy: '16', r: '13', pathLength: '1' })) circle.setAttribute(key, value);
+		ring.append(circle);
+		doc.body.append(ring);
+		this.pencilHold = { ring, fingerprint: latest.fingerprint, started: performance.now() };
+	}
+
+	private lastPencilTap: { pane: WeakRef<HTMLElement>; path: string; page: number; annotationId?: string; x: number; y: number; at: number } | null = null;
 	private pendingStylusTouch: PendingStylusTouch | null = null;
 	private activeStylusTouchMove: { doc: Document; listener: (evt: TouchEvent) => void } | null = null;
 	private cancelledPencilPointerIds = new Set<number>();
@@ -2379,7 +2411,8 @@ export default class PdfHighlighterPlugin extends Plugin {
 			if (!owner) return false;
 			const { view: pdfView, pageIndex } = owner;
 			const toolbarRight = pdfView.getToolbarRightElement();
-			const toolbar = toolbarRight ? this.annotationToolbars.get(toolbarRight) : undefined;
+			if (!toolbarRight) return false;
+			const toolbar = this.annotationToolbars.get(toolbarRight);
 			if (!toolbar || toolbar.regionSelection) return false;
 			const color = this.settings.colors.find((option) => option.id === toolbar.colorId) ?? getDefaultColor(this.settings);
 			const pageElement = pdfView.getPageElement(pageIndex);
@@ -2392,6 +2425,8 @@ export default class PdfHighlighterPlugin extends Plugin {
 				pageIndex,
 				clientX,
 				clientY,
+				input.kind === 'touch' && toolbar.highlighting && this.selectionOverlay !== null &&
+					this.selectionOverlayDocument === textLayer.ownerDocument,
 			);
 			if (!selection) return false;
 
@@ -2403,6 +2438,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 				pdfView,
 				pageElement,
 				textLayer,
+				toolbarRight,
 				colorId: color.id,
 				highlighting: toolbar.highlighting,
 				colorHex: color.hex,
@@ -2421,15 +2457,19 @@ export default class PdfHighlighterPlugin extends Plugin {
 		}
 	}
 
-	private isPencilGestureCurrent(gesture: ActivePencilGesture): boolean {
+	private isPencilGestureCurrent(gesture: ActivePencilGesture, forCommit = false): boolean {
 		if (this.isUnloading || this.pencilGesture !== gesture || gesture.generation !== this.selectionGestureGeneration ||
-			!this.isCapturedPdfCurrent(gesture.capture) || !gesture.textLayer.isConnected ||
-			gesture.pdfView.getPageElement(gesture.selection.pageIndex) !== gesture.pageElement ||
-			!gesture.pageElement.contains(gesture.textLayer) ||
-			(gesture.selection.anchor &&
-				gesture.pdfView.findPageIndexForNode(gesture.selection.anchor.node) !== gesture.selection.pageIndex)) return false;
-		const toolbarRight = gesture.pdfView.getToolbarRightElement();
-		const toolbar = toolbarRight ? this.annotationToolbars.get(toolbarRight) : undefined;
+			gesture.capture.file.path !== gesture.capture.path || !gesture.textLayer.isConnected ||
+			(gesture.selection.anchor && !gesture.textLayer.contains(gesture.selection.anchor.node))) return false;
+		// The indexed page belongs to the live viewer and file. Recheck workspace
+		// ownership and the exact text layer on lift, before the PDF can be edited.
+		const { pdfView, selection } = gesture;
+		if (forCommit && (!this.isCapturedPdfCurrent(gesture.capture) ||
+			pdfView.getToolbarRightElement() !== gesture.toolbarRight)) return false;
+		if (!forCommit && pdfView.getRenderedPageElement) {
+			if (!pdfView.getRenderedPageElement(selection.pageIndex)?.contains(gesture.textLayer)) return false;
+		} else if (pdfView.getPageElement(selection.pageIndex) !== gesture.pageElement) return false;
+		const toolbar = this.annotationToolbars.get(gesture.toolbarRight);
 		const color = this.settings.colors.find((option) => option.id === gesture.colorId);
 		return toolbar !== undefined && toolbar.highlighting === gesture.highlighting && toolbar.colorId === gesture.colorId && color?.hex === gesture.colorHex;
 	}
@@ -2473,6 +2513,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 	}
 
 	private cancelPencilGesture(clearSelection: boolean) {
+		this.clearPencilHold();
 		const gesture = this.pencilGesture;
 		if (!gesture) {
 			this.detachStylusTouchMove();
@@ -2526,15 +2567,15 @@ export default class PdfHighlighterPlugin extends Plugin {
 		let layer: HTMLElement | null = gesture.textLayer;
 		if (clientX < bounds.left || clientX > bounds.right || clientY < bounds.top || clientY > bounds.bottom) {
 			const page = gesture.pdfView.getPageIndexAtPoint?.(clientX, clientY);
-			const element = page == null ? null : gesture.pdfView.getPageElement(page);
-			layer = element?.matches('.textLayer') ? element : null;
+			const element = page == null ? null : gesture.pdfView.getRenderedPageElement(page);
+			layer = element?.querySelector<HTMLElement>('.textLayer') ?? null;
 		}
 		const changed = extendPencilTextSelection(gesture.selection, clientX, clientY, layer);
 		// Read overlay geometry before mutating textLayer class/style so the
 		// getBoundingClientRect/getClientRects calls do not force a synchronous
 		// style recalculation across ~1,000 textLayer child spans.
 		if (paintOverlay && changed) this.refreshSelectionOverlay();
-		if (gesture.selection.hasRange) this.applyPencilSelectionColor(gesture);
+		if (gesture.selection.hasRange && !gesture.selection.previewRange) this.applyPencilSelectionColor(gesture);
 	}
 
 	private async finishPencilGesture(
@@ -2545,7 +2586,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 		if (this.pencilGesture !== gesture) return 'cancelled';
 		this.detachStylusTouchMove();
 		this.cancelQueuedPencilGestureUpdate(gesture);
-		if (!this.isPencilGestureCurrent(gesture)) {
+		if (!this.isPencilGestureCurrent(gesture, true)) {
 			this.cancelPencilGesture(true);
 			this.lastPdfClick = null;
 			this.lastTouchPressPoint = null;
@@ -2560,15 +2601,11 @@ export default class PdfHighlighterPlugin extends Plugin {
 			this.refreshSelectionOverlay();
 			return 'tap';
 		}
-		const selection = gesture.pdfView.containerEl.ownerDocument.defaultView?.getSelection();
-		const selectionIsOwned = Boolean(selection && !selection.isCollapsed && selection.rangeCount > 0 &&
-			selection.anchorNode && selection.focusNode && gesture.textLayer.contains(selection.anchorNode) &&
-			gesture.pdfView.containerEl.contains(selection.focusNode) &&
-			gesture.pdfView.findPageIndexForNode(selection.anchorNode) === gesture.selection.pageIndex &&
-			gesture.pdfView.findPageIndexForNode(selection.focusNode) !== null);
-		const selectionContext = selectionIsOwned ? this.trySelectionContext(gesture.pdfView) : null;
-		if (!gesture.selection.hasRange || !selection?.toString().trim() || !selectionContext || !selectionContext.segments.length ||
+		const selection = finishPencilTextSelection(gesture.selection);
+		const selectionContext = selection ? this.trySelectionContext(gesture.pdfView) : null;
+		if (!selectionContext || !selectionContext.segments.length ||
 			selectionContext.capture.file !== gesture.capture.file || selectionContext.pdfView.containerEl !== gesture.capture.pdfView.containerEl) {
+			if (gesture.selection.previewRange) selection?.removeAllRanges();
 			this.cancelPencilGesture(true);
 			this.lastPdfClick = null;
 			this.lastTouchPressPoint = null;
@@ -2584,7 +2621,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 			this.showSelectionActions(selectionContext, gesture.color);
 			return 'gesture';
 		}
-		const save = this.performHighlight(selectionContext, gesture.color);
+		const save = this.performHighlight(selectionContext, gesture.color, gesture.input.kind === 'touch');
 		this.restorePencilSelectionColor(gesture);
 		this.refreshSelectionOverlay();
 		await save;
@@ -2593,6 +2630,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 
 	private handleStylusTouchStart(ownerDocument: Document, event: TouchEvent) {
 		this.trackTouchStart(ownerDocument, event);
+		if (event.touches.length > 1) this.clearPencilHold();
 		const changed = Array.from(event.changedTouches);
 		const active = this.pencilGesture;
 		const hasFinger = changed.some((touch) => touch.touchType !== 'stylus');
@@ -2633,14 +2671,25 @@ export default class PdfHighlighterPlugin extends Plugin {
 		if (!insideToolbar) this.lastTouchPressPoint = { x: touch.clientX, y: touch.clientY };
 		this.recordPdfPress({ target, clientX: touch.clientX, clientY: touch.clientY });
 		const claimed = this.startPencilGesture(target, touch.clientX, touch.clientY, { kind: 'touch', id: touch.identifier });
-		if (claimed) {
+		const nativeHighlight = !claimed && !insideToolbar && isDomNode(target) &&
+			(target.nodeType === 1 ? target as Element : target.parentElement)?.closest('.highlightAnnotation[data-annotation-id]');
+		if (claimed || nativeHighlight) this.startPencilHold(ownerDocument, touch.clientX, touch.clientY);
+		if (claimed || this.pencilHold) {
 			this.attachStylusTouchMove(ownerDocument);
-			if (this.pencilGesture?.selection.anchor && event.cancelable) event.preventDefault();
+			if ((this.pencilHold || this.pencilGesture?.selection.anchor) && event.cancelable) event.preventDefault();
 		}
 	}
 
 	private handleStylusTouchMove(ownerDocument: Document, event: TouchEvent) {
 		const gesture = this.pencilGesture;
+		if (!gesture && this.pencilHold) {
+			const pending = this.pendingStylusTouch;
+			const tip = Array.from(event.touches).find(t => t.identifier === pending?.id);
+			if (!tip || !pending || event.touches.length !== 1 || Math.hypot(tip.clientX - pending.x, tip.clientY - pending.y) >= 4) {
+				this.clearPencilHold();
+			}
+			return;
+		}
 		if (!gesture || gesture.input.kind !== 'touch' || gesture.pdfView.containerEl.ownerDocument !== ownerDocument) return;
 		const fingerIsDown = Array.from(event.touches).some((touch) => touch.identifier !== gesture.input.id || touch.touchType !== 'stylus');
 		if (event.touches.length > 1 || fingerIsDown) {
@@ -2655,6 +2704,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 		const touch = Array.from(event.changedTouches).find((candidate) => candidate.identifier === gesture.input.id);
 		if (!touch) return;
 		gesture.selection.moved ||= hasPencilDragDistance(gesture.selection, touch.clientX, touch.clientY);
+		if (gesture.selection.moved && this.pencilHold) this.clearPencilHold();
 		if (event.cancelable) event.preventDefault();
 		this.queuePencilGestureUpdate(gesture, touch.clientX, touch.clientY);
 	}
@@ -2670,9 +2720,32 @@ export default class PdfHighlighterPlugin extends Plugin {
 		const press = this.pendingPress;
 		this.pendingPress = null;
 		const gesture = this.pencilGesture;
+		if (!gesture && this.pencilHold) {
+			const hold = this.pencilHold;
+			this.clearPencilHold();
+			const click = this.lastPdfClick;
+			if (click && this.settings.pencilHoldUndo && performance.now() - hold.started >= 750 &&
+				Math.hypot(touch.clientX - pending.x, touch.clientY - pending.y) < 4 && this.isCapturedPdfCurrent(click.capture)) {
+				this.lastPencilTap = null;
+				this.lastPdfClick = null;
+				this.lastTouchPressPoint = null;
+				await this.applyPdfHistory(click.capture.pdfView, 'undo', hold.fingerprint);
+				return;
+			}
+		}
 		if (gesture?.input.kind === 'touch' && gesture.input.id === touch.identifier) {
+			const hold = this.pencilHold;
+			this.clearPencilHold();
+			const completedHold = hold && performance.now() - hold.started >= 750;
 			const outcome = await this.finishPencilGesture(gesture, touch.clientX, touch.clientY);
-			if (outcome !== 'tap') return;
+			if (outcome === 'tap' && completedHold && this.settings.pencilHoldUndo === true) {
+				this.lastPencilTap = null;
+				this.lastPdfClick = null;
+				this.lastTouchPressPoint = null;
+				await this.applyPdfHistory(gesture.pdfView, 'undo', hold.fingerprint);
+				return;
+			}
+			if (outcome !== 'tap') { this.lastPencilTap = null; return; }
 		}
 		if (pending.insideToolbar || this.isInsideActivePopup(touch.target)) return;
 		if (!press || !shouldKeepPressForGesture({
@@ -2687,13 +2760,26 @@ export default class PdfHighlighterPlugin extends Plugin {
 			return;
 		}
 		this.lastTouchPressPoint ??= { x: touch.clientX, y: touch.clientY };
-		// A Pencil tap still opens the existing annotation controls. Passing no
-		// commit target prevents a tap-created native selection from auto-saving.
-		this.scheduleSelectionUpdate(0);
+		const click = this.lastPdfClick;
+		const previous = this.lastPencilTap;
+		const now = performance.now();
+		const twice = click && previous && now - previous.at < 350 &&
+			(!click.annotationId || !previous.annotationId || click.annotationId === previous.annotationId) &&
+			click.capture.path === previous.path && click.capture.pdfView.containerEl === previous.pane.deref() &&
+			click.pageIndex === previous.page && Math.hypot(click.clientX - previous.x, click.clientY - previous.y) <= 16;
+		this.lastPencilTap = click && !twice ? {
+			pane: new WeakRef(click.capture.pdfView.containerEl), path: click.capture.path, page: click.pageIndex, annotationId: click.annotationId,
+			x: click.clientX, y: click.clientY, at: now,
+		} : null;
+		if (twice) {
+			this.cancelPendingSelectionUpdate();
+			await this.showCandidatesForClick(click, false, undefined, true);
+		} else this.scheduleSelectionUpdate(0);
 	}
 
 	private handleStylusTouchCancel(ownerDocument: Document, event: TouchEvent) {
 		this.trackTouchEnd(ownerDocument, event);
+		this.clearPencilHold();
 		const gesture = this.pencilGesture;
 		if (gesture?.input.kind === 'touch' && gesture.pdfView.containerEl.ownerDocument === ownerDocument &&
 			Array.from(event.changedTouches).some((touch) => touch.identifier !== gesture.input.id)) {
@@ -2766,6 +2852,10 @@ export default class PdfHighlighterPlugin extends Plugin {
 		const overlay = this.selectionOverlay;
 		if (!overlay || this.isUnloading) return;
 		const gesture = this.pencilGesture;
+		if (gesture?.selection.previewRange) {
+			this.paintSelectionOverlay(gesture.pdfView, gesture.selection.hasRange ? gesture.selection.previewRange : undefined);
+			return;
+		}
 		const selectionDocument = this.selectionOverlayDocument ?? gesture?.pdfView.containerEl.ownerDocument;
 		const selection = selectionDocument?.defaultView?.getSelection();
 		if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
@@ -2999,7 +3089,8 @@ export default class PdfHighlighterPlugin extends Plugin {
 			defaultColorId: this.settings.defaultColorId,
 		};
 		let popup: IconPopup;
-		const copyCandidate = (candidate: CandidateChoice, dismiss = true) => {
+		let disposeEndpoints: (() => void) | undefined;
+		const copyCandidate = (candidate: CandidateChoice, dismiss = true, withSource = false) => {
 			if (this.isUnloading || !this.isCapturedPdfCurrent(capture)) return;
 			if (candidate.regionBox) {
 				void copyPdfRegionImage(capture.pdfView, candidate.pageIndex, candidate.regionBox,
@@ -3009,11 +3100,16 @@ export default class PdfHighlighterPlugin extends Plugin {
 				);
 				return;
 			}
+			const page = candidate.pageIndex + 1;
+			const target = candidate.target;
+			const sourceLink = withSource && target
+				? `[[${capture.file.path}${annotationSubpath(page, `${target.objectNumber}R${target.generationNumber || ''}`)}|p. ${page}]]`
+				: undefined;
 			void copyPdfHighlightText(capture.pdfView, candidate.pageIndex, candidate,
-				() => !this.isUnloading && this.isCapturedPdfCurrent(capture)).then(
+				() => !this.isUnloading && this.isCapturedPdfCurrent(capture), sourceLink).then(
 				() => {
 					if (dismiss) {
-						new Notice('Inscribe PDF: copied highlighted text to the clipboard.');
+						new Notice(sourceLink ? 'Copied quotation with page link.' : 'Inscribe PDF: copied highlighted text to the clipboard.');
 						if (this.activePopup === popup) popup.hide();
 					}
 				},
@@ -3028,7 +3124,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 			onEditNote: (candidate) => {
 				if (candidate.target) this.openAnnotationNote(capture, candidate.target, candidate.note, position);
 			},
-			onCopy: (candidate) => copyCandidate(candidate),
+			onCopy: (candidate, withSource) => copyCandidate(candidate, true, withSource),
 			onRemove: (candidate) => {
 				if (!candidate.target) return;
 				const target = candidate.target;
@@ -3036,6 +3132,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 				void this.performRemoveTarget(capture, target);
 			},
 			onDismiss: () => {
+				disposeEndpoints?.();
 				if (this.selectedAnnotation?.popup === popup) this.clearSelectedAnnotation();
 				if (this.activePopup === popup) { this.activePopup = null; this.menuGeneration++; }
 			},
@@ -3043,6 +3140,25 @@ export default class PdfHighlighterPlugin extends Plugin {
 		this.activePopup = popup;
 		const candidate = candidates.length === 1 ? candidates[0] : undefined;
 		if (candidate?.target) {
+			const target = candidate.target;
+			if (!candidate.regionBox && !candidate.unsupportedReason && candidate.quoteRects?.length && this.pdfSessions) {
+				disposeEndpoints = showHighlightEndpoints(popup.el, capture.pdfView, target.pageIndex, candidate.quoteRects, range => {
+					if (this.activePopup !== popup || !this.isCapturedPdfCurrent(capture) || !this.pdfSessions) return;
+					const segments = selectionSegmentsForRange(capture.pdfView, range);
+					const segment = segments?.length === 1 ? segments[0] : null;
+					if (!segment || segment.pageIndex !== target.pageIndex) return;
+					const fragment = range.cloneContents();
+					for (const br of Array.from(fragment.querySelectorAll('br'))) br.replaceWith('\n');
+					const quote = fragment.textContent || segment.text;
+					const geometry = selectionRectsToQuadPoints(segment.pageLocalRects, segment.viewport,
+						HIGHLIGHT_EXPAND_TOP, HIGHLIGHT_EXPAND_BOTTOM);
+					this.hideActiveMenu();
+					void this.pdfSessions.mutate(capture.file, { kind: 'resize', target,
+						edit: { ...geometry, quote } }).then(result => {
+						if (result.changed && !this.isUnloading) this.applySessionVisualResult(capture.file, result);
+					}).catch((error: unknown) => new Notice('Could not resize highlight: ' + (error as Error).message));
+				});
+			}
 			this.selectedAnnotation = {
 				capture, target: candidate.target, popup,
 				copy: canCopyHighlight(candidate) ? () => copyCandidate(candidate, false) : null,
@@ -3258,15 +3374,15 @@ export default class PdfHighlighterPlugin extends Plugin {
 		await sessions?.flushAllDirty();
 	}
 
-	private performHighlight(ctx: SelectionContext, color: RgbColor): Promise<HighlightTarget | undefined> {
-		const operation = this.commitHighlight(ctx, color);
+	private performHighlight(ctx: SelectionContext, color: RgbColor, pencil = false): Promise<HighlightTarget | undefined> {
+		const operation = this.commitHighlight(ctx, color, pencil);
 		this.pendingHighlights.add(operation);
 		const remove = () => this.pendingHighlights.delete(operation);
 		void operation.then(remove, remove);
 		return operation;
 	}
 
-	private async commitHighlight(ctx: SelectionContext, color: RgbColor): Promise<HighlightTarget | undefined> {
+	private async commitHighlight(ctx: SelectionContext, color: RgbColor, pencil: boolean): Promise<HighlightTarget | undefined> {
 		const { capture, pdfView, segments } = ctx;
 		if (this.isUnloading) return;
 		if (!this.isCapturedPdfCurrent(capture)) {
@@ -3337,7 +3453,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 					preview = previews.length > 0 ? { dispose: () => { for (const item of previews) item.dispose(); } } : null;
 					if (preview) this.pendingPreviews.add(preview);
 				}
-				ownerWindow.getSelection()?.removeAllRanges();
+				this.clearPdfOwnedSelection(pdfView.containerEl, ownerDocument);
 				this.paintSelectionOverlay(null);
 				this.hideActiveMenu();
 				if (coldSession && preview) {
@@ -3356,6 +3472,11 @@ export default class PdfHighlighterPlugin extends Plugin {
 					else this.invalidateHighlightIndex();
 				}
 				preview?.dispose();
+				if (pencil && result.changed) {
+					const pages = new Map<number, QuadRect[]>();
+					for (const annotation of annotations) pages.set(annotation.pageIndex, quadPointsToRects(annotation.quadPoints));
+					this.latestPencilHighlights.set(capture.file, { fingerprint: result.sessionFingerprint, pages });
+				}
 				const page = result.highlightIndex.get(segments[0]!.pageIndex);
 				const added = result.pendingOverlays.find((entry) => entry.revision === result.revision &&
 					entry.pageIndex === segments[0]!.pageIndex);
@@ -3369,7 +3490,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 			});
 			preview = previews.length > 0 ? { dispose: () => { for (const item of previews) item.dispose(); } } : null;
 			if (preview) this.pendingPreviews.add(preview);
-			ownerWindow.getSelection()?.removeAllRanges();
+			this.clearPdfOwnedSelection(pdfView.containerEl, ownerDocument);
 			this.paintSelectionOverlay(null);
 			this.hideActiveMenu();
 
@@ -3523,14 +3644,14 @@ export default class PdfHighlighterPlugin extends Plugin {
 		}
 	}
 
-	private async applyPdfHistory(pdfView: ActivePdfView, direction: PdfHistoryDirection) {
+	private async applyPdfHistory(pdfView: ActivePdfView, direction: PdfHistoryDirection, expectedFingerprint?: string) {
 		if (this.isUnloading) return;
 		this.cancelPendingSelectionUpdate();
 		this.hideActiveMenu();
 		const capture = capturePdfTarget(pdfView.file, pdfView);
 		if (this.pdfSessions?.hasSession(capture.path)) {
 			try {
-				const result = await this.pdfSessions.undoOrRedo(capture.file, direction);
+				const result = await this.pdfSessions.undoOrRedo(capture.file, direction, expectedFingerprint);
 				if (this.isUnloading) return;
 				if (result.status === 'applied') this.applySessionVisualResult(capture.file, result);
 				this.refreshAnnotationToolbars();
@@ -3543,6 +3664,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 				return;
 			}
 		}
+		if (expectedFingerprint !== undefined) return;
 		type HistoryValue =
 			| { status: 'empty' | 'mismatch' }
 			| { status: 'ready'; transition: PdfHistoryTransition };

@@ -39,6 +39,12 @@ export type PdfObjectUndoPatch =
 		nextAP: PDFObject;
 	}
 	| {
+		kind: 'resize';
+		pageIndex: number;
+		targetRef: PDFRef;
+		entries: { key: string; before?: PDFObject; after: PDFObject }[];
+	}
+	| {
 		kind: 'note';
 		pageIndex: number;
 		targetRef: PDFRef;
@@ -377,6 +383,14 @@ export function applyUndoPatchToDoc(
 				if (nextValue === undefined) page.node.delete(annotsKey);
 				else page.node.set(annotsKey, nextValue);
 				dirtyRefs.push(patch.pageRef);
+			} else if (patch.kind === 'resize') {
+				const dict = pdfDoc.context.lookup(patch.targetRef, PDFDict);
+				for (const entry of patch.entries) {
+					const value = direction === 'undo' ? entry.before : entry.after;
+					if (value) dict.set(PDFName.of(entry.key), value);
+					else dict.delete(PDFName.of(entry.key));
+				}
+				dirtyRefs.push(patch.targetRef);
 			} else if (patch.kind === 'recolor') {
 				const dict = pdfDoc.context.lookup(patch.targetRef, PDFDict);
 				const cVal = direction === 'undo' ? patch.prevC : patch.nextC;
@@ -424,6 +438,9 @@ export function copyUndoPatch(patch: PdfObjectUndoPatch, context: PDFContext): P
 		if (value instanceof PDFRawStream) return PDFRawStream.of(copy(value.dict), value.getContents().slice());
 		return value?.clone(context);
 	}
+	if (patch.kind === 'resize') return { ...patch, entries: patch.entries.map(entry => ({
+		...entry, before: copy(entry.before), after: copy(entry.after),
+	})) };
 	if (patch.kind === 'annots') return { ...patch, prevAnnots: copy(patch.prevAnnots), nextAnnots: copy(patch.nextAnnots) };
 	if (patch.kind === 'recolor') return {
 		...patch, prevC: copy(patch.prevC), nextC: copy(patch.nextC), prevAP: copy(patch.prevAP), nextAP: copy(patch.nextAP),
@@ -2251,6 +2268,43 @@ function findExactHighlightLocationInDoc(
 		}
 	}
 	return { pdfDoc, page, context, annots, annotationIndex, ref, dict };
+}
+
+export function resizeHighlightInDoc(
+	pdfDoc: PDFDocument, snapshot: DocumentSnapshot | null, target: DocHighlightTarget,
+	edit: { quadPoints: number[]; box: PdfBox; quote: string },
+): PdfObjectUndoPatch[] {
+	const { context, dict, ref } = findExactHighlightLocationInDoc(pdfDoc, target);
+	validateInputQuadPoints(edit.quadPoints, edit.box);
+	const quote = normalizeQuote(edit.quote);
+	const geometry = readHighlightGeometry(context, ref);
+	const color = readRgbColor(context, dict);
+	const oldQuads = readQuadPoints(context, dict);
+	if (!quote || !geometry || geometry.invalidReason || !color || !oldQuads || dict.has(PDFName.of(REGION_KEY))) {
+		throw new Error('This annotation cannot be resized as a text highlight.');
+	}
+	if (pdfDoc.getPages().some((page, i) => i !== target.pageIndex &&
+		safeDictionaryArray(page.node, PDFName.of('Annots'))?.asArray().some(value => value instanceof PDFRef && sameRef(value, ref)))) {
+		throw new Error('This highlight is shared across pages.');
+	}
+	const appearance = checkRecolorAppearance(context, dict, geometry, oldQuads, color);
+	if (appearance.reason && appearance.filteredReplacementOpacity === undefined) throw new Error(appearance.reason);
+	const opacity = appearance.filteredReplacementOpacity ?? appearance.graphicsState?.ca ??
+		safeContextNumber(context, dict.get(PDFName.of('CA'))) ?? DEFAULT_OPACITY;
+	return withExplicitSnapshotTracking(pdfDoc, snapshot, () => {
+		const stream = createHighlightAppearance(context, edit.quadPoints, edit.box, color, opacity);
+		const oldAP = dict.get(PDFName.of('AP'));
+		const { left, bottom, right, top } = edit.box;
+		const replacements: [string, PDFObject][] = [
+			['Rect', context.obj([left, bottom, right, top])], ['QuadPoints', context.obj(edit.quadPoints)],
+			[QUOTE_KEY, PDFHexString.fromText(quote)],
+		];
+		const entries = replacements.map(([key, after]) => ({ key, before: dict.get(PDFName.of(key)), after }));
+		const nextAP = replaceNormalAppearance(context, dict, appearance, stream, false);
+		entries.push({ key: 'AP', before: oldAP, after: nextAP });
+		for (const entry of entries) dict.set(PDFName.of(entry.key), entry.after);
+		return { result: [{ kind: 'resize', pageIndex: target.pageIndex, targetRef: ref, entries }], dirtyRefs: [ref] };
+	});
 }
 
 /** Sets /Contents on an exact indirect /Highlight annotation inside an open PDFDocument. */

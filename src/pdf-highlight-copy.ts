@@ -14,13 +14,15 @@ export async function copyPdfHighlightText(
 	pageIndex: number,
 	highlight: CopyableHighlight,
 	isCurrent: () => boolean,
+	sourceLink?: string,
 ): Promise<void> {
 	const win = view.containerEl.ownerDocument.defaultView;
 	const clipboard = win?.navigator.clipboard;
 	if (!clipboard) throw new Error('Clipboard access is unavailable.');
 	if (!isCurrent()) throw new Error('The PDF changed before the text could be copied.');
+	const format = (text: string) => sourceLink ? `${text}\n\n${sourceLink}` : text;
 	if (highlight.quote?.trim()) {
-		await clipboard.writeText(highlight.quote);
+		await clipboard.writeText(format(highlight.quote));
 		return;
 	}
 
@@ -32,7 +34,7 @@ export async function copyPdfHighlightText(
 		if (!isCurrent() || view.getPdfJsDocument() !== pdf) throw new Error('The PDF changed before the text could be copied.');
 		const text = extractQuote(rects, items);
 		if (!text) throw new Error('No selectable text was found under this highlight.');
-		return text;
+		return format(text);
 	});
 
 	// Start the write inside the click or shortcut so WebKit retains user activation.

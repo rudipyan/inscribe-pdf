@@ -10,8 +10,7 @@ import type { PencilCaretPoint, PencilContact } from './pencil-caret';
 export { caretPointInTextLayer, findRenderedTextLayer };
 export type { PencilCaretPoint };
 
-/** State for one Pencil drag. DOM selection is only changed after the drag
- * crosses the movement threshold, so a tap remains an annotation tap. */
+/** State for one Pencil drag. A tap leaves the selection alone. */
 export interface PencilTextSelection {
 	textLayer: HTMLElement;
 	pageIndex: number;
@@ -22,6 +21,8 @@ export interface PencilTextSelection {
 	anchorContact: PencilContact;
 	appliedAnchor: PencilCaretPoint | null;
 	appliedFocus?: PencilCaretPoint;
+	/** iOS Highlight paints this range without activating WebKit's selection UI. */
+	previewRange?: Range;
 	moved: boolean;
 	hasRange: boolean;
 }
@@ -68,6 +69,7 @@ export function beginPencilTextSelection(
 	pageIndex: number,
 	clientX: number,
 	clientY: number,
+	detachedPreview = false,
 ): PencilTextSelection | null {
 	const contact = { x: clientX, y: clientY };
 	if (!pencilContactInTextLayer(textLayer, contact)) return null;
@@ -79,6 +81,7 @@ export function beginPencilTextSelection(
 		anchor: null,
 		anchorContact: contact,
 		appliedAnchor: null,
+		previewRange: detachedPreview ? document.createRange() : undefined,
 		moved: false,
 		hasRange: false,
 	};
@@ -105,13 +108,17 @@ export function extendPencilTextSelection(
 	}
 	state.moved = true;
 	const doc = state.textLayer.ownerDocument;
-	const selection = doc.defaultView?.getSelection();
-	if (!selection) {
-		state.hasRange = false;
-		return hadRange;
-	}
 	// While crossing an inter-page gap, keep the last confirmed range.
-	if (!focusLayer) return false;
+	if (!focusLayer) {
+		const { previewRange, appliedAnchor, appliedFocus } = state;
+		if (previewRange && hadRange && appliedAnchor && appliedFocus &&
+			(!appliedAnchor.node.isConnected || !appliedFocus.node.isConnected ||
+				!(rangeHasEndpoints(previewRange, appliedAnchor, appliedFocus) || rangeHasEndpoints(previewRange, appliedFocus, appliedAnchor)))) {
+			clearPencilTextSelection(state);
+			return true;
+		}
+		return false;
+	}
 	if (focusLayer.ownerDocument !== doc || !focusLayer.isConnected) return false;
 	let anchor = state.anchor;
 	const contact = { x: clientX, y: clientY };
@@ -130,8 +137,34 @@ export function extendPencilTextSelection(
 	} else {
 		return false;
 	}
-	if (!anchor?.node.isConnected || !focus?.node.isConnected) {
+	if (!anchor?.node.isConnected || !focus?.node.isConnected || !state.textLayer.contains(anchor.node)) {
 		clearPencilTextSelection(state);
+		state.hasRange = false;
+		return hadRange;
+	}
+	if (state.previewRange) {
+		const range = state.previewRange;
+		const backward = anchor.node === focus.node ? anchor.offset > focus.offset :
+			Boolean(anchor.node.compareDocumentPosition(focus.node) & anchor.node.DOCUMENT_POSITION_PRECEDING);
+		const start = backward ? focus : anchor;
+		const end = backward ? anchor : focus;
+		const unchanged = rangeHasEndpoints(range, start, end);
+		try {
+			if (!unchanged) {
+				range.setStart(start.node, start.offset);
+				range.setEnd(end.node, end.offset);
+			}
+			state.appliedAnchor = anchor;
+			state.appliedFocus = focus;
+			state.hasRange = !range.collapsed;
+			return hadRange !== state.hasRange || (!unchanged && state.hasRange);
+		} catch {
+			clearPencilTextSelection(state);
+			return hadRange;
+		}
+	}
+	const selection = doc.defaultView?.getSelection();
+	if (!selection) {
 		state.hasRange = false;
 		return hadRange;
 	}
@@ -160,12 +193,45 @@ export function extendPencilTextSelection(
 	}
 }
 
-export function clearPencilTextSelection(state: PencilTextSelection): void {
+function rangeHasEndpoints(range: Range, start: PencilCaretPoint, end: PencilCaretPoint): boolean {
+	return range.startContainer === start.node && range.startOffset === start.offset &&
+		range.endContainer === end.node && range.endOffset === end.offset;
+}
+
+/** Publish an iPad preview only on lift. WebKit's Selection.toString() includes
+ * rendered line breaks that a detached Range's toString() omits. */
+export function finishPencilTextSelection(state: PencilTextSelection): Selection | null {
+	if (!state.hasRange) return null;
+	const { previewRange, appliedAnchor: anchor, appliedFocus: focus } = state;
+	if (previewRange) {
+		if (!anchor?.node.isConnected || !focus?.node.isConnected || previewRange.collapsed ||
+			!(rangeHasEndpoints(previewRange, anchor, focus) || rangeHasEndpoints(previewRange, focus, anchor))) return null;
+		try {
+			state.textLayer.ownerDocument.defaultView?.getSelection()?.setBaseAndExtent(anchor.node, anchor.offset, focus.node, focus.offset);
+		} catch {
+			return null;
+		}
+	}
+	return ownedNativePencilSelection(state);
+}
+
+function ownedNativePencilSelection(state: PencilTextSelection): Selection | null {
 	const selection = state.textLayer.ownerDocument.defaultView?.getSelection();
 	const { appliedAnchor, appliedFocus } = state;
-	if (appliedAnchor && appliedFocus && selection && !selection.isCollapsed &&
+	return appliedAnchor && appliedFocus && selection && !selection.isCollapsed &&
 		selection.anchorNode === appliedAnchor.node && selection.anchorOffset === appliedAnchor.offset &&
-		selection.focusNode === appliedFocus.node && selection.focusOffset === appliedFocus.offset) selection.removeAllRanges();
+		selection.focusNode === appliedFocus.node && selection.focusOffset === appliedFocus.offset ? selection : null;
+}
+
+export function clearPencilTextSelection(state: PencilTextSelection): void {
+	if (state.previewRange) {
+		state.previewRange.collapse(true);
+		state.hasRange = false;
+		state.appliedAnchor = null;
+		state.appliedFocus = undefined;
+		return;
+	}
+	ownedNativePencilSelection(state)?.removeAllRanges();
 }
 
 /** A caret at a word's end is ambiguous. Snap it only when the stylus contact

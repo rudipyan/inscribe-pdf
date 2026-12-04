@@ -20,6 +20,27 @@ it('paints owned native range rectangles clipped below the toolbar and inside th
  expect(f.range.getClientRects).toHaveBeenCalledOnce(); expect(f.doc.createTreeWalker).not.toHaveBeenCalled(); expect(f.doc.createRange).not.toHaveBeenCalled();
 });
 
+it('looks up a shared text layer by page index once and clears the preview if the viewer releases it', () => {
+ const f = fixture();
+ const searchPane = vi.spyOn(f.view, 'getPageElement');
+ const findPage = vi.spyOn(f.view, 'findPageIndexForNode').mockReturnValue(0);
+ const page = { matches: () => false, querySelector: (selector: string) => selector === '.textLayer' ? f.layers[0] : null };
+ const getRenderedPageElement = vi.fn((_index: number): typeof page | null => page);
+ const view = { ...f.view, getRenderedPageElement };
+ f.range.endContainer = { ...f.nodes[0]! };
+ const inPane = f.view.containerEl.contains;
+ f.view.containerEl.contains = node => node === f.range.endContainer || inPane(node);
+
+ expect(liveSelectionOverlayRects(view as never, f.range as never)).toEqual([{ left: 0, top: 80, width: 700, height: 20 }]);
+ expect(getRenderedPageElement.mock.calls).toEqual([[0]]);
+ expect(findPage).toHaveBeenCalledOnce();
+
+ getRenderedPageElement.mockReturnValue(null);
+ expect(liveSelectionOverlayRects(view as never, f.range as never)).toEqual([]);
+ expect(searchPane).not.toHaveBeenCalled();
+ expect(f.range.getClientRects).toHaveBeenCalledOnce();
+});
+
 it('intersects the visual viewport while preserving fixed viewport coordinates', () => {
  const f = fixture(); Object.assign(f.doc.defaultView.visualViewport, { offsetLeft: 100, offsetTop: 90, width: 450, height: 200 });
  expect(liveSelectionOverlayRects(f.view as never, f.range as never)).toEqual([{ left: 100, top: 90, width: 450, height: 10 }]);

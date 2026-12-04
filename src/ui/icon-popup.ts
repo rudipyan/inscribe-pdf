@@ -3,7 +3,7 @@
 // CSS variables + the `clickable-icon` class (see styles.css), so it inherits
 // the active theme's colors -- the failure mode of the first custom popup
 // (hardcoded colors, unreadable in dark themes) can't recur.
-import { Scope, setIcon, setTooltip, type App } from 'obsidian';
+import { Platform, Scope, setIcon, setTooltip, type App } from 'obsidian';
 import { popupMaxSize } from '../palette-editor';
 import { bindPopupDragging } from './popup-drag';
 import { bindAutoNoteSize, countNoteWords, NOTE_WORD_LIMIT } from './note-editor-size';
@@ -266,11 +266,11 @@ export function showNoteEditorPopup(
 		if (onClick) btnEl.addEventListener('click', onClick);
 		return btnEl;
 	};
-	const micButton = makeButton('mic', 'Dictate note');
-	micButton.classList.add('study-pdf-note-format-button');
+	const micButton = Platform.isIosApp ? null : makeButton('mic', 'Dictate note');
+	micButton?.classList.add('study-pdf-note-format-button');
 	const saveButton = makeButton('check', 'Save note', () => { void submit(); });
 	const cancel = () => {
-		dictation.abort();
+		dictation?.abort();
 		options.onCancel();
 	};
 	const cancelButton = makeButton('x', 'Cancel', cancel);
@@ -279,10 +279,11 @@ export function showNoteEditorPopup(
 	dictationStatus.hidden = true;
 	const syncEditingControls = () => {
 		const state = status.getAttribute('data-state');
-		micButton.disabled = composing || state === 'pending' || state === 'saved';
-		formatControls.setDisabled(micButton.disabled || dictating);
+		const disabled = composing || state === 'pending' || state === 'saved';
+		if (micButton) micButton.disabled = disabled;
+		formatControls.setDisabled(disabled || dictating);
 	};
-	const dictation = bindNoteDictation(input, micButton, dictationStatus, {
+	const dictation = micButton && bindNoteDictation(input, micButton, dictationStatus, {
 		canDictate: () => preview.hidden && !micButton.disabled,
 		onActiveChange(active) {
 			dictating = active;
@@ -307,7 +308,7 @@ export function showNoteEditorPopup(
 	};
 	const submit = async () => {
 		if (pending || closed || status.getAttribute('data-state') === 'saved' || countNoteWords(input.value) > wordLimit) return;
-		dictation.abort();
+		dictation?.abort();
 		pending = true;
 		updateStatus('pending');
 		try {
@@ -332,7 +333,7 @@ export function showNoteEditorPopup(
 
 	input.addEventListener('compositionstart', () => {
 		composing = true;
-		dictation.abort();
+		dictation?.abort();
 		syncEditingControls();
 	});
 	input.addEventListener('compositionend', () => {
@@ -393,11 +394,11 @@ export function showNoteEditorPopup(
 		el,
 		reposition: () => positioning.schedule(),
 		preserveOnScroll: true,
-		get preserveOnBlur() { return dictating; },
+		get preserveOnBlur() { return dictating || (Platform.isIosApp && doc.activeElement === input); },
 		hide() {
 			if (closed) return;
 			closed = true;
-			dictation.dispose();
+			dictation?.dispose();
 			if (savedCloseTimer) doc.defaultView?.clearTimeout(savedCloseTimer);
 			stopAutoSize();
 			stopDragging();

@@ -128,6 +128,58 @@ it('leaves Pencil selectionchange painting to its gesture batch', () => {
  f.fire('selectionchange'); expect(f.frames.size).toBe(0); expect(f.plugin.refreshSelectionOverlay).not.toHaveBeenCalled();
 });
 
+it('ignores a replacement system selection when a Select-mode Pencil lifts in a page gap', async () => {
+ const f = fixture();
+ const state = {
+  textLayer: f.view.containerEl, moved: true, hasRange: true,
+  appliedAnchor: { node: f.selection.anchorNode, offset: 0 },
+  appliedFocus: { node: f.selection.focusNode, offset: 8 },
+ };
+ const gesture = { pdfView: f.view, capture: f.capture, highlighting: false, selection: state, frameRequestId: null };
+ f.plugin.pencilGesture = gesture;
+ f.plugin.isPencilGestureCurrent = () => true;
+ // A page gap preserves the gesture's last confirmed endpoints.
+ f.plugin.applyPencilGesturePoint = vi.fn();
+ await f.plugin.finishPencilGesture(gesture, 20, 30);
+ expect(f.plugin.trySelectionContext).not.toHaveBeenCalled();
+ expect(f.plugin.showSelectionActions).not.toHaveBeenCalled();
+ expect(f.plugin.performHighlight).not.toHaveBeenCalled();
+});
+
+it('paints the private Pencil range even when the iPad system selection is collapsed', () => {
+ const f = fixture();
+ f.selection.isCollapsed = true;
+ const state = { hasRange: true, previewRange: f.range };
+ f.plugin.pencilGesture = { pdfView: f.view, selection: state };
+ f.plugin.refreshSelectionOverlay();
+ expect(f.plugin.paintSelectionOverlay).toHaveBeenLastCalledWith(f.view, f.range);
+ state.hasRange = false;
+ f.plugin.refreshSelectionOverlay();
+ expect(f.plugin.paintSelectionOverlay).toHaveBeenLastCalledWith(f.view, undefined);
+});
+
+it('checks only the captured page during Pencil frames and checks the live file again before saving', () => {
+ const f = fixture();
+ const textLayer = { isConnected: true, contains: () => true };
+ const page = { contains: (node: unknown) => node === textLayer };
+ Object.assign(f.view, {
+  getRenderedPageElement: vi.fn(() => page),
+  getPageElement: vi.fn(() => textLayer),
+  findPageIndexForNode: () => 0,
+ });
+ const gesture = { pdfView: f.view, capture: f.capture, textLayer, pageElement: textLayer, toolbarRight: f.right,
+  generation: f.plugin.selectionGestureGeneration, colorId: f.plugin.settings.colors[0].id, colorHex: f.plugin.settings.colors[0].hex,
+  highlighting: true, selection: { pageIndex: 0, anchor: null, previewRange: f.range } };
+ f.plugin.pencilGesture = gesture;
+ expect(f.plugin.isPencilGestureCurrent(gesture)).toBe(true);
+ expect(f.plugin.isCapturedPdfCurrent).not.toHaveBeenCalled();
+ expect(f.view.getPageElement).not.toHaveBeenCalled();
+ f.plugin.isCapturedPdfCurrent.mockReturnValue(false);
+ expect(f.plugin.isPencilGestureCurrent(gesture, true)).toBe(false);
+ f.view.getRenderedPageElement.mockReturnValue(null);
+ expect(f.plugin.isPencilGestureCurrent(gesture)).toBe(false);
+});
+
 it('defers a scheduled PDF prewarm until active Pencil selection ends', async () => {
  const f = fixture();
  const file = Object.assign(f.view.file, { stat: { size: 12 } });

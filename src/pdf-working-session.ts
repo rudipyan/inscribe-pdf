@@ -11,6 +11,7 @@ import {
 	getStoredQuotesFromDoc,
 	loadPdfDocForSession,
 	recolorHighlightInDoc,
+	resizeHighlightInDoc,
 	reinspectHighlightTargetInDoc,
 	removeHighlightInDoc,
 	replaceOverlappingHighlightsInDoc,
@@ -79,6 +80,7 @@ export interface SessionUndoResult {
 export type SessionMutationOp =
 	| { kind: 'add-highlights'; optionsList: AddHighlightOptions[] }
 	| { kind: 'replace-overlapping'; optionsList: AddHighlightOptions[] }
+	| { kind: 'resize'; target: HighlightTarget; edit: Pick<AddHighlightOptions, 'box' | 'quadPoints'> & { quote: string } }
 	| { kind: 'recolor'; target: HighlightTarget; color: RgbColor }
 	| { kind: 'set-note'; target: HighlightTarget; note: string }
 	| { kind: 'remove'; target: HighlightTarget }
@@ -263,6 +265,12 @@ export class PdfSessionManager<File extends SessionFileLike> {
 		return [...session.pendingAddedRefs.values()].sort(
 			(a, b) => a.pageIndex - b.pageIndex || a.revision - b.revision,
 		);
+	}
+
+	matchesHistoryFingerprint(file: File, fingerprint: string): boolean {
+		const key = normalizeVaultRelativePath(file.path);
+		const session = this.sessions.get(key) ?? this.suspended.get(key);
+		return session?.file === file && session.sessionFingerprint === fingerprint;
 	}
 
 	historyStatus(file: File, path: string): { canUndo: boolean; canRedo: boolean } {
@@ -492,6 +500,17 @@ export class PdfSessionManager<File extends SessionFileLike> {
 				);
 			}
 
+			if (activeOp.kind === 'resize') {
+				this.assertTargetMatchesSession(session, activeOp.target);
+				const patches = resizeHighlightInDoc(session.pdfDoc, session.baseSnapshot, activeOp.target, activeOp.edit);
+				const key = targetRefKey(activeOp.target);
+				const pending = session.pendingAddedRefs.get(key);
+				return this.commitInMemoryMutation(session, [activeOp.target.pageIndex], patches,
+					pending ? 'overlay-only' : 'memory-canvas-refresh', revision => {
+						if (pending) session.pendingAddedRefs.set(key, { ...pending, quadPoints: [...activeOp.edit.quadPoints], revision });
+					});
+			}
+
 			if (activeOp.kind === 'recolor') {
 				this.assertTargetMatchesSession(session, activeOp.target);
 				const { updatedCount, patches } = recolorHighlightInDoc(session.pdfDoc, session.baseSnapshot, {
@@ -605,11 +624,11 @@ export class PdfSessionManager<File extends SessionFileLike> {
 		});
 	}
 
-	undoOrRedo(file: File, direction: 'undo' | 'redo'): Promise<SessionUndoResult> {
-		return this.trackMutation(this.applyHistory(file, direction));
+	undoOrRedo(file: File, direction: 'undo' | 'redo', expectedFingerprint?: string): Promise<SessionUndoResult> {
+		return this.trackMutation(this.applyHistory(file, direction, expectedFingerprint));
 	}
 
-	private async applyHistory(file: File, direction: 'undo' | 'redo'): Promise<SessionUndoResult> {
+	private async applyHistory(file: File, direction: 'undo' | 'redo', expectedFingerprint?: string): Promise<SessionUndoResult> {
 		const key = normalizeVaultRelativePath(file.path);
 		const suspended = this.suspended.get(key);
 		const session = this.sessions.get(key) ?? (suspended?.file === file ? await this.ensureSession(file) : undefined);
@@ -628,7 +647,8 @@ export class PdfSessionManager<File extends SessionFileLike> {
 				throw new Error(`PDF is no longer at "${session.path}".`);
 			}
 			const stepIndex = direction === 'undo' ? session.undoCursor - 1 : session.undoCursor;
-			if (stepIndex < 0 || stepIndex >= session.undoStack.length) {
+			if ((expectedFingerprint !== undefined && session.sessionFingerprint !== expectedFingerprint) ||
+				stepIndex < 0 || stepIndex >= session.undoStack.length) {
 				return {
 					status: 'empty',
 					revision: session.revision,
@@ -999,7 +1019,7 @@ export class PdfSessionManager<File extends SessionFileLike> {
 	): Promise<SessionMutationOp> {
 		let mappedTargetOrder: { pageIndex: number; annotsOrder: number; geometrySignature?: string } | null = null;
 		let validatedTarget: HighlightTarget | null = null;
-		if (op.kind === 'recolor' || op.kind === 'remove') {
+		if (op.kind === 'resize' || op.kind === 'recolor' || op.kind === 'remove') {
 			this.assertTargetMatchesSession(session, op.target);
 			validatedTarget = op.target;
 		} else if (op.kind === 'set-note') {
@@ -1032,7 +1052,7 @@ export class PdfSessionManager<File extends SessionFileLike> {
 			session.incrementalMode = upgraded.incrementalMode;
 			session.highlightIndex = new Map();
 			session.indexedPages.clear();
-			if (mappedTargetOrder && (op.kind === 'recolor' || op.kind === 'set-note' || op.kind === 'remove')) {
+			if (mappedTargetOrder && (op.kind === 'resize' || op.kind === 'recolor' || op.kind === 'set-note' || op.kind === 'remove')) {
 				const order = mappedTargetOrder;
 				this.indexPage(session, order.pageIndex);
 				const upgradedEntries = session.highlightIndex.get(order.pageIndex) ?? [];

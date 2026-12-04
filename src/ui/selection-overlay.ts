@@ -103,6 +103,7 @@ interface OverlayPdfView {
 	getPdfScrollElement(): HTMLElement | null;
 	findPageIndexForNode(node: Node): number | null;
 	getPageElement(pageIndex: number): HTMLElement | null;
+	getRenderedPageElement?(pageIndex: number): HTMLElement | null;
 }
 
 interface SelectionClip {
@@ -185,12 +186,12 @@ export function liveSelectionOverlayRects(view: OverlayPdfView, range: Range): O
 		const firstLayer = textLayerFor(range.startContainer);
 		const lastLayer = textLayerFor(range.endContainer);
 		const firstPage = view.findPageIndexForNode(range.startContainer);
-		const lastPage = view.findPageIndexForNode(range.endContainer);
+		const lastPage = firstLayer === lastLayer ? firstPage : view.findPageIndexForNode(range.endContainer);
 		if (!firstLayer || !lastLayer || firstPage === null || lastPage === null ||
 			!Number.isInteger(firstPage) || firstPage < 0 || !Number.isInteger(lastPage) || firstPage > lastPage) return [];
 		const layers: HTMLElement[] = [];
 		for (let index = firstPage; index <= lastPage; index++) {
-			const page = view.getPageElement(index);
+			const page = view.getRenderedPageElement ? view.getRenderedPageElement(index) : view.getPageElement(index);
 			const layer = page?.matches('.textLayer') ? page : page?.querySelector<HTMLElement>('.textLayer');
 			if (!layer || !layer.isConnected || !pane.contains(layer) ||
 				(index === firstPage && layer !== firstLayer) || (index === lastPage && layer !== lastLayer)) return [];

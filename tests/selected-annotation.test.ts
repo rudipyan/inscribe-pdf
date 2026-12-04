@@ -67,6 +67,16 @@ describe('selected annotation keyboard copy', () => {
 		expect(f.clearOutline).not.toHaveBeenCalled();
 		f.actions().onDismiss!(); expect(f.clearOutline).toHaveBeenCalledOnce();
 	});
+	it('copies an imported quotation and links to its exact PDF annotation on hold', async () => {
+		const f = fixture();
+		const candidate = { ...f.candidate, pageIndex: 3, target: { ...f.candidate.target!, generationNumber: 2 },
+			quote: null, quoteRects: [{ left: 70, right: 235, bottom: 10, top: 20 }] };
+		f.select([candidate]);
+		f.actions().onCopy(candidate, true);
+		await vi.waitFor(() => expect(f.writeText).toHaveBeenCalledExactlyOnceWith(
+			'highlighted words\n\n[[article.pdf#page=4&annotation=12R2|p. 4]]',
+		));
+	});
 	it('copies the selected area using the existing image path', () => {
 		const f = fixture(); const box = { left: 1, bottom: 2, right: 3, top: 4 };
 		f.select([{ ...f.candidate, regionBox: box, quote: null }]); f.key();

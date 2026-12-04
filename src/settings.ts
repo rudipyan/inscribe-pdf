@@ -73,9 +73,19 @@ export class PdfHighlighterSettingTab extends PluginSettingTab {
 				.onClick(() => new PaletteEditorModal(this.app, this.getPaletteEditor()).open()));
 	}
 
+	private addHoldToggle(setting: Setting): void {
+		setting.setDesc('Hold the Pencil still on your most recent Pencil highlight, then lift when the ring fills.')
+			.addToggle(toggle => toggle.setValue(this.host.settings.pencilHoldUndo === true)
+				.onChange(async value => { await this.host.saveSettings({ ...this.host.settings, pencilHoldUndo: value }); }));
+	}
+
 	/** Obsidian 1.13+ renders declarative definitions instead of calling display(). */
 	getSettingDefinitions(): SettingDefinitionItem[] {
 		return [{
+			type: 'group',
+			heading: 'Pencil gestures',
+			items: [{ name: 'Hold to undo highlight', render: setting => this.addHoldToggle(setting) }],
+		}, {
 			type: 'group',
 			heading: 'Highlight colors',
 			items: [{
@@ -90,6 +100,7 @@ export class PdfHighlighterSettingTab extends PluginSettingTab {
 	display(): void {
 		const { containerEl } = this;
 		containerEl.empty();
+		this.addHoldToggle(new Setting(containerEl).setName('Hold to undo highlight'));
 		new Setting(containerEl).setName('Highlight colors').setHeading();
 		this.addPaletteModalButton(new Setting(containerEl).setName('Customize palette'));
 	}

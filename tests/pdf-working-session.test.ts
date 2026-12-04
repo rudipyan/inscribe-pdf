@@ -132,7 +132,7 @@ describe('PdfSessionManager incremental saves, batching, conflicts, and undo/red
 		expect(detectIncrementalMode(encryptedBytes, loaded.pdfDoc, true)).toBe('full-rewrite');
 
 		const h = createHarness(encryptedBytes, { debounceMs: 20, maxWaitMs: 100 });
-		await h.manager.mutate(h.file, { kind: 'add-highlights', optionsList: [makeHighlight(0, 200)] });
+		const initialDraw = await h.manager.mutate(h.file, { kind: 'add-highlights', optionsList: [makeHighlight(0, 200)] });
 		await h.manager.flushNow(h.file.path);
 		expect(h.writes).toHaveLength(1);
 		expect(h.manager.historyStatus(h.file, h.file.path)).toEqual({ canUndo: true, canRedo: false });
@@ -148,6 +148,8 @@ describe('PdfSessionManager incremental saves, batching, conflicts, and undo/red
 		expect(Math.abs(h.diskBytes().byteLength - afterFirstFlush.byteLength)).toBeLessThan(8192);
 		expect(h.manager.historyStatus(h.file, h.file.path)).toEqual({ canUndo: true, canRedo: false });
 
+		// A hold started before the newer edit must never undo that edit.
+		expect((await h.manager.undoOrRedo(h.file, 'undo', initialDraw.sessionFingerprint)).status).toBe('empty');
 		// Undo + Redo still work after flush #1 and flush #2!
 		const undoRes = await h.manager.undoOrRedo(h.file, 'undo');
 		expect(undoRes.status).toBe('applied');

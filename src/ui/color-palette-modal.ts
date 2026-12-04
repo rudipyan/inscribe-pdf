@@ -13,7 +13,7 @@ export interface CandidateChoice extends HighlightInfo {
 export interface CandidateChoiceActions {
 	onRecolor(target: HighlightTarget, color: RgbColor): void;
 	onEditNote(candidate: CandidateChoice): void;
-	onCopy(candidate: CandidateChoice): void;
+	onCopy(candidate: CandidateChoice, withSource?: boolean): void;
 	onRemove(candidate: CandidateChoice): void;
 	onDismiss?(): void;
 }
@@ -74,11 +74,15 @@ export function showColorPaletteModal(
 		copy.setAttribute('aria-label', candidate.regionBox ? `Copy selected area for ${candidateLabel}` : canCopy
 			? `Copy highlighted text for ${candidateLabel}`
 			: `Copy unavailable for ${candidateLabel}: no highlighted text`);
-		setTooltip(copy, candidate.regionBox ? 'Copy selected area' : canCopy ? 'Copy highlighted text' : 'No highlighted text to copy');
+		const canCopySource = canCopy && !candidate.regionBox && !!candidate.target;
+		if (canCopySource) copy.setAttribute('aria-description', 'Hold to include the page link.');
+		setTooltip(copy, canCopySource ? 'Copy highlighted text (hold for page link)' : candidate.regionBox ? 'Copy selected area' : canCopy ? 'Copy highlighted text' : 'No highlighted text to copy');
 		setIcon(copy, 'copy');
-		copy.addEventListener('click', () => {
-			if (canCopy) actions.onCopy(candidate);
-		});
+		if (canCopySource) {
+			bindHighlightCopyPress(copy, (withSource) => actions.onCopy(candidate, withSource));
+		} else {
+			copy.addEventListener('click', () => { if (canCopy) actions.onCopy(candidate); });
+		}
 
 		const colorRow = actionRow.createDiv({ cls: 'study-pdf-candidate-color-options' });
 		colorRow.setAttribute('role', 'group');
@@ -143,4 +147,38 @@ function colorToRgb(hex: string): RgbColor {
 
 function sameRgbColor(a: RgbColor, b: RgbColor): boolean {
 	return Math.abs(a.r - b.r) < 1e-6 && Math.abs(a.g - b.g) < 1e-6 && Math.abs(a.b - b.b) < 1e-6;
+}
+
+
+// Decide on release so WebKit receives the clipboard request during user activation.
+export function bindHighlightCopyPress(button: HTMLButtonElement, copy: (withSource: boolean) => void) {
+	let press: { id: number; start: number; x: number; y: number } | null = null;
+	let ignoreClick = false;
+	button.addEventListener('pointerdown', (event) => {
+		if (!event.isPrimary || event.button !== 0) return;
+		ignoreClick = false;
+		press = { id: event.pointerId, start: event.timeStamp, x: event.clientX, y: event.clientY };
+	});
+	button.addEventListener('pointermove', (event) => {
+		if (press?.id === event.pointerId && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 8) {
+			press = null;
+			ignoreClick = true;
+		}
+	});
+	const cancel = (event: PointerEvent) => {
+		if (press?.id === event.pointerId) { press = null; ignoreClick = true; }
+	};
+	button.addEventListener('pointercancel', cancel);
+	button.addEventListener('pointerleave', cancel);
+	button.addEventListener('contextmenu', (event) => { if (press) event.preventDefault(); });
+	button.addEventListener('pointerup', (event) => {
+		if (press?.id !== event.pointerId) return;
+		const held = event.timeStamp - press.start >= 500;
+		press = null;
+		if (held) { ignoreClick = true; copy(true); }
+	});
+	button.addEventListener('click', (event) => {
+		if (!ignoreClick || event.detail === 0) copy(false);
+		ignoreClick = false;
+	});
 }

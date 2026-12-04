@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('obsidian', () => ({
+	Platform: { isIosApp: false },
 	Scope: class { register() {} },
 	setIcon: vi.fn(),
 	setTooltip: vi.fn(),
 }));
 vi.mock('../src/ui/popup-drag', () => ({ bindPopupDragging: vi.fn(() => () => undefined) }));
 
+import { Platform } from 'obsidian';
 import { showNoteEditorPopup } from '../src/ui/icon-popup';
 
 type FakeChild = FakeElement | FakeText;
@@ -195,6 +197,18 @@ function openEditor(initial: string, onSave: (note: string) => Promise<boolean |
 }
 
 afterEach(() => vi.clearAllMocks());
+
+it('leaves voice input to the system keyboard on iPad', () => {
+	Object.assign(Platform, { isIosApp: true });
+	try {
+		const editor = openEditor('Initial note');
+		expect(editor.button('Dictate note')).toBeUndefined();
+		expect(editor.input.value).toBe('Initial note');
+		editor.popup.hide();
+	} finally {
+		Object.assign(Platform, { isIosApp: false });
+	}
+});
 
 describe('note editor formatting controls', () => {
 	it('formats the selected text with toolbar buttons and Cmd/Ctrl shortcuts, preserving Unicode and caret', () => {
