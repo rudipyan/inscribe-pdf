@@ -831,6 +831,18 @@ body.study-pdf-focus-active .mobile-navbar {
 	display: none !important;
 }
 
+/* Clean view (two-finger tap): only the pages. The toolbars stay in the DOM so
+   leaving clean view restores them exactly as they were. */
+.workspace-leaf.study-pdf-focus.study-pdf-clean .pdf-toolbar,
+.workspace-leaf.study-pdf-focus.study-pdf-clean .study-pdf-annotation-toolbar,
+.workspace-leaf.study-pdf-focus.study-pdf-clean .pdf-sidebar-container {
+	display: none !important;
+}
+
+body.study-pdf-clean-active .mobile-toolbar {
+	display: none !important;
+}
+
 .study-pdf-horizontal-scroll-stable {
 	/* Only active while every visible page fits the PDF viewport. */
 	overscroll-behavior-x: none;

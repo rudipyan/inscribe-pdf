@@ -29,7 +29,24 @@ export interface PdfPageViewLike {
 	canvas?: HTMLCanvasElement | null;
 	_annotationCanvasMap?: Map<unknown, unknown> | null;
 	detailView?: { update?(options: { underlyingViewUpdated: boolean }): void } | null;
+	/** Native PDF.js page reset; the next forceRendering() redraws the page. */
+	reset?(options: {
+		keepAnnotationLayer: boolean;
+		keepAnnotationEditorLayer: boolean;
+		keepXfaLayer: boolean;
+		keepTextLayer: boolean;
+	}): void;
 	_getRenderingContext?: (context: CanvasRenderingContext2D, transform: number[] | null) => Record<string, unknown>;
+}
+
+/** PDF.js replaced or resized this page's canvas while the plugin was drawing
+ * it offscreen, typically because a pinch zoom re-rendered the page. The new
+ * document is fine; only this page must be redrawn natively at its new size. */
+export class PdfPageRerenderedError extends Error {
+	constructor() {
+		super('Inscribe PDF: the page changed while its annotations were being drawn.');
+		this.name = 'PdfPageRerenderedError';
+	}
 }
 
 /** Standard annotation appearances are painted into the page canvas too. Draw
@@ -96,9 +113,10 @@ export async function refreshPageCanvas(
 		const sx = width / size.width;
 		const sy = height / size.height;
 		await updatedPage.render(pageView._getRenderingContext(scratchContext, [sx, 0, 0, sy, 0, 0])).promise;
-		if (!isCurrent() || pageView.canvas !== canvas || pageView.viewport !== viewport ||
+		if (!isCurrent()) throw new Error('Inscribe PDF: the page changed while its annotations were being drawn.');
+		if (pageView.canvas !== canvas || pageView.viewport !== viewport ||
 			canvas.width !== width || canvas.height !== height || (parent && canvas.parentNode !== parent)) {
-			throw new Error('Inscribe PDF: the page changed while its annotations were being drawn.');
+			throw new PdfPageRerenderedError();
 		}
 		copyRaster(scratch);
 	} finally {

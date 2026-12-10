@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { fingerprintPdfBytes, refreshPageAnnotationLayer, refreshPageCanvas, shouldSuppressPdfViewReload } from '../src/pdf-in-place';
+import { fingerprintPdfBytes, PdfPageRerenderedError, refreshPageAnnotationLayer, refreshPageCanvas, shouldSuppressPdfViewReload } from '../src/pdf-in-place';
 
 describe('refreshPageCanvas', () => {
 	function fixture() {
@@ -35,6 +35,14 @@ describe('refreshPageCanvas', () => {
 		await expect(refreshPageCanvas(f.pageView, { rotate: 0, render }, () => false)).rejects.toThrow('page changed');
 		expect(f.context.drawImage).not.toHaveBeenCalled();
 		expect(f.scratch.width).toBe(0);
+	});
+
+	it('reports a page that pdf.js re-rendered (for example after a zoom) as recoverable', async () => {
+		const f = fixture();
+		const zoomed = { ...f.pageView.canvas } as unknown as HTMLCanvasElement;
+		const render = vi.fn(() => ({ promise: Promise.resolve().then(() => { f.pageView.canvas = zoomed; }) }));
+		await expect(refreshPageCanvas(f.pageView, { rotate: 0, render }, () => true)).rejects.toBeInstanceOf(PdfPageRerenderedError);
+		expect(f.context.drawImage).not.toHaveBeenCalled();
 	});
 
 	it('copies a completed preview raster without rendering the updated page again', async () => {

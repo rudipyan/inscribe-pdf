@@ -112,6 +112,9 @@ import {
 } from './pdf-annotation-history';
 import { classifyPdfKeyboardShortcut, isPotentialPdfKeyboardShortcut } from './pdf-keyboard-shortcuts';
 import { createPdfReadingLayout, type PdfReadingLayoutController } from './pdf-reading-layout';
+import { TwoFingerTapDetector, type TouchContact } from './two-finger-tap';
+import { DiagnosticsLog } from './diagnostics-log';
+import { DiagnosticsRecorder } from './diagnostics-recorder';
 import {
 	clearPdfReadingAppearance,
 	setPdfReadingAppearance,
@@ -201,6 +204,8 @@ interface PendingStylusTouch {
 	insideToolbar: boolean;
 }
 
+const DIAGNOSTICS_LOG_PATH = 'Inscribe PDF diagnostics.md';
+
 interface PdfFocusModeState {
 	containerEl: HTMLElement;
 	file: TFile;
@@ -208,6 +213,9 @@ interface PdfFocusModeState {
 	toolbar: AnnotationToolbar;
 	toolbarObserver: MutationObserver | null;
 	returnFocusEl: HTMLElement | null;
+	/** Clean view: every toolbar hidden, only the pages. Toggled by a
+	 * two-finger tap; Escape and another two-finger tap leave it. */
+	clean: boolean;
 }
 
 interface PdfOverlayViewState {
@@ -592,6 +600,9 @@ export default class PdfHighlighterPlugin extends Plugin {
 	private readonly pdfMutationCoordinator = new PdfMutationCoordinator();
 	private highlightIndexGeneration = 0;
 	private highlightIndexBuild: { key: string; file: TFile; generation: number; promise: Promise<HighlightIndex> } | null = null;
+	private readonly diagnostics = new DiagnosticsLog(() => performance.now());
+	private diagnosticsRecorder: DiagnosticsRecorder | null = null;
+	private diagnosticsAutosave = 0;
 
 	async onload() {
 		const pluginConflict = await inspectStudyPdfPluginConflict(this.app.vault.configDir, {
@@ -764,6 +775,21 @@ export default class PdfHighlighterPlugin extends Plugin {
 				return true;
 			},
 		});
+
+		this.addCommand({
+			id: 'toggle-diagnostics-recording',
+			name: 'Start or stop recording diagnostics',
+			callback: () => this.toggleDiagnosticsRecording(),
+		});
+
+		this.addCommand({
+			id: 'save-diagnostics-log',
+			name: 'Save diagnostics log to vault',
+			callback: () => { void this.saveDiagnosticsLog(true); },
+		});
+		this.registerEvent(this.app.workspace.on('layout-change', () => {
+			if (this.diagnostics.isRecording) this.diagnosticsRecorder?.syncViews(getAllPdfViews(this.app));
+		}));
 
 		this.addCommand({
 			id: 'redo-pdf-annotation',
@@ -1060,6 +1086,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 			binding.registerDomEvent(ownerDocument, 'touchcancel', (evt) => this.handleStylusTouchCancel(ownerDocument, evt), { passive: true });
 			binding.register(() => this.detachStylusTouchMove(ownerDocument));
 		}
+		this.bindTwoFingerCleanViewTap(binding, ownerDocument);
 		// Repositions the popup as the viewport moves. A focused note editor and
 		// the candidate chooser stay available through scrolling.
 		// On mobile, focusing that textarea makes the OS scroll the page to lift
@@ -1142,6 +1169,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 	}
 
 	onunload() {
+		this.stopDiagnosticsRecorder();
 		this.pdfContextMenu?.hide();
 		this.pdfContextMenu = null;
 		const sessions = this.pdfSessions;
@@ -1633,9 +1661,11 @@ export default class PdfHighlighterPlugin extends Plugin {
 			const exitCenterY = exitRect.top + exitRect.height / 2;
 			const exitHitTarget = ownerDocument.elementFromPoint(exitCenterX, exitCenterY);
 			const toolbarIsVisible = state.toolbar.el.isConnected && toolbarRect.width > 0 && toolbarRect.height > 0;
-			const exitIsReachable = toolbarIsVisible && exitButton.isConnected && exitRect.width > 0 && exitRect.height > 0 &&
+			// Clean view hides the toolbar on purpose; a two-finger tap or
+			// Escape is the way out, so only the coverage check applies.
+			const exitIsReachable = state.clean || (toolbarIsVisible && exitButton.isConnected && exitRect.width > 0 && exitRect.height > 0 &&
 				exitCenterX >= 0 && exitCenterY >= 0 && exitCenterX < width && exitCenterY < height &&
-				Boolean(exitHitTarget && (exitHitTarget === exitButton || exitButton.contains(exitHitTarget)));
+				Boolean(exitHitTarget && (exitHitTarget === exitButton || exitButton.contains(exitHitTarget))));
 			const tolerance = 8;
 			if (rect.left > tolerance || rect.top > tolerance ||
 				rect.right < width - tolerance || rect.bottom < height - tolerance || !exitIsReachable) {
@@ -1645,10 +1675,111 @@ export default class PdfHighlighterPlugin extends Plugin {
 		});
 	}
 
-	private togglePdfFocusMode(pdfView: ActivePdfView, toolbar: AnnotationToolbar) {
+	private toggleDiagnosticsRecording() {
+		if (this.diagnostics.isRecording) {
+			this.stopDiagnosticsRecorder();
+			this.diagnostics.stop();
+			void this.saveDiagnosticsLog(true);
+			return;
+		}
+		this.diagnostics.start();
+		this.diagnosticsRecorder = new DiagnosticsRecorder(this.diagnostics, window);
+		this.diagnosticsRecorder.start();
+		// Autosave so a log survives the app being force-quit after a freeze.
+		this.diagnosticsAutosave = window.setInterval(() => {
+			if (this.diagnostics.hasUnsavedEntries) void this.saveDiagnosticsLog(false);
+		}, 30_000);
+		try { this.diagnosticsRecorder.syncViews(getAllPdfViews(this.app)); } catch { /* Views attach on the next layout change. */ }
+		new Notice(`Inscribe PDF: recording diagnostics. Run the command again to stop; the log is saved to "${DIAGNOSTICS_LOG_PATH}".`);
+	}
+
+	private stopDiagnosticsRecorder() {
+		if (this.diagnosticsAutosave) window.clearInterval(this.diagnosticsAutosave);
+		this.diagnosticsAutosave = 0;
+		this.diagnosticsRecorder?.stop();
+		this.diagnosticsRecorder = null;
+	}
+
+	private async saveDiagnosticsLog(announce: boolean) {
+		const header = [
+			`saved ${new Date().toISOString()}`,
+			`plugin ${this.manifest.version}`,
+			`platform ${Platform.isIosApp ? 'iOS app' : Platform.isMobile ? 'mobile' : 'desktop'}, ${window.innerWidth}x${window.innerHeight} @${window.devicePixelRatio}x`,
+			`recording ${this.diagnostics.isRecording ? 'on' : 'off'}`,
+		];
+		try {
+			await this.app.vault.adapter.write(DIAGNOSTICS_LOG_PATH, this.diagnostics.format(header));
+			if (announce) new Notice(`Inscribe PDF: diagnostics saved to "${DIAGNOSTICS_LOG_PATH}".`);
+		} catch (error) {
+			if (announce) new Notice(`Inscribe PDF: could not save diagnostics -- ${(error as Error).message}`);
+		}
+	}
+
+	/** A quick two-finger tap on the pages toggles clean view: only the PDF,
+	 * no Obsidian or plugin toolbars. Listens passively in the capture phase, so
+	 * pinch zoom and scrolling are never blocked; those gestures move and are
+	 * rejected by the detector. */
+	private bindTwoFingerCleanViewTap(binding: Component, ownerDocument: Document) {
+		const detector = new TwoFingerTapDetector();
+		let targetView: ActivePdfView | null = null;
+		const contacts = (list: TouchList): TouchContact[] => Array.from(list, (touch) => ({
+			id: touch.identifier, x: touch.clientX, y: touch.clientY, stylus: touch.touchType === 'stylus',
+		}));
+		const pdfViewForTarget = (target: EventTarget | null): ActivePdfView | null => {
+			if (!isDomNode(target)) return null;
+			try {
+				return getAllPdfViews(this.app).find((view) => {
+					const scroller = view.getPdfScrollElement();
+					return Boolean(scroller?.contains(target));
+				}) ?? null;
+			} catch {
+				return null;
+			}
+		};
+		const options = { passive: true, capture: true };
+		binding.registerDomEvent(ownerDocument, 'touchstart', (evt) => {
+			if (evt.touches.length === evt.changedTouches.length) {
+				// First contact(s) of a new gesture: only taps on the pages count.
+				detector.reset();
+				targetView = pdfViewForTarget(evt.target);
+			}
+			if (!targetView) return;
+			detector.start(contacts(evt.changedTouches), evt.timeStamp);
+		}, options);
+		binding.registerDomEvent(ownerDocument, 'touchmove', (evt) => {
+			if (targetView) detector.move(contacts(evt.changedTouches));
+		}, options);
+		const finish = (evt: TouchEvent) => {
+			if (!targetView) return;
+			const recognised = detector.end(contacts(evt.changedTouches), evt.timeStamp);
+			if (evt.touches.length > 0) return;
+			const view = targetView;
+			targetView = null;
+			if (!recognised || this.isUnloading) return;
+			if (this.activePopup?.el.ownerDocument === ownerDocument || this.pencilGesture) return;
+			const toolbarRight = view.getToolbarRightElement();
+			const toolbar = toolbarRight ? this.annotationToolbars.get(toolbarRight)?.toolbar : undefined;
+			const live = getAllPdfViews(this.app).find((candidate) => candidate.containerEl === view.containerEl && candidate.file === view.file);
+			if (!toolbar || !live) return;
+			this.togglePdfFocusMode(live, toolbar, true);
+		};
+		binding.registerDomEvent(ownerDocument, 'touchend', finish, options);
+		binding.registerDomEvent(ownerDocument, 'touchcancel', finish, options);
+	}
+
+	private togglePdfFocusMode(pdfView: ActivePdfView, toolbar: AnnotationToolbar, clean = false) {
 		const ownerDocument = pdfView.containerEl.ownerDocument;
 		const current = this.pdfFocusModes.get(ownerDocument);
 		if (current?.containerEl === pdfView.containerEl && current.file === pdfView.file) {
+			if (clean && !current.clean) {
+				// Already full screen from the toolbar button: just drop the chrome.
+				this.preparePdfForLayoutChange(pdfView);
+				current.clean = true;
+				current.leafEl.classList.add('study-pdf-clean');
+				ownerDocument.body?.classList.add('study-pdf-clean-active');
+				this.refreshNativePageWidthAfterLayout(pdfView.containerEl, pdfView.file);
+				return;
+			}
 			this.exitPdfFocusMode(ownerDocument, true);
 			return;
 		}
@@ -1669,9 +1800,14 @@ export default class PdfHighlighterPlugin extends Plugin {
 			toolbar,
 			toolbarObserver: null,
 			returnFocusEl,
+			clean,
 		};
 		leafEl.classList.add('study-pdf-focus');
 		ownerDocument.body?.classList.add('study-pdf-focus-active');
+		if (clean) {
+			leafEl.classList.add('study-pdf-clean');
+			ownerDocument.body?.classList.add('study-pdf-clean-active');
+		}
 		this.pdfFocusModes.set(ownerDocument, state);
 		this.watchPdfFocusToolbar(ownerDocument, state);
 		this.refreshNativePageWidthAfterLayout(pdfView.containerEl, pdfView.file);
@@ -1693,9 +1829,9 @@ export default class PdfHighlighterPlugin extends Plugin {
 			if (this.pencilGesture?.pdfView.containerEl === state.containerEl) this.cancelPencilGesture(true);
 		}
 		state.toolbarObserver?.disconnect();
-		state.leafEl.classList.remove('study-pdf-focus');
+		state.leafEl.classList.remove('study-pdf-focus', 'study-pdf-clean');
 		if (!Array.from(this.pdfFocusModes.keys()).some((document) => document === ownerDocument)) {
-			ownerDocument.body?.classList.remove('study-pdf-focus-active');
+			ownerDocument.body?.classList.remove('study-pdf-focus-active', 'study-pdf-clean-active');
 		}
 		this.pdfReadingLayouts.get(state.containerEl)?.controller.refresh();
 		this.refreshNativePageWidthAfterLayout(state.containerEl, state.file);
@@ -4065,6 +4201,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 					}
 				}
 				if (!context.isDiskStatCurrent()) throw new PdfDiskChangedBeforeWriteError('The PDF changed while preparing the background save.');
+				this.diagnostics.record('save', `${path}: ${bytes.byteLength} bytes, ${inPlace.length} in-place, ${fallback.length} reload`);
 				context.markOwnWriteStarted(writeMtime);
 				await this.app.vault.modifyBinary(file, toArrayBuffer(bytes), { mtime: writeMtime });
 			} catch (error) {
@@ -4107,7 +4244,9 @@ export default class PdfHighlighterPlugin extends Plugin {
 							view.acknowledgeInPlacePdfWrite?.(token);
 							return;
 						}
+						const refreshStarted = performance.now();
 						if (visualBytes) result = await view.refreshAnnotationsInPlace(visualBytes, pagesToRefresh, token);
+						this.diagnostics.record('refresh', `${result}, pages ${pagesToRefresh.map((page) => page + 1).join(',')}, ${Math.round(performance.now() - refreshStarted)}ms`);
 						if (result === 'refreshed' && state) {
 							state.document = view.getRenderDocumentIdentity?.();
 							for (const page of pagesToRefresh) state.canvasRevisions.set(page, context.canvasRevisions.get(page)!);
@@ -4129,6 +4268,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 				}
 				if (result === 'superseded' || this.isUnloading) return;
 
+				this.diagnostics.record('reload', `full PDF view reload after save (${result})`);
 				const curtain = showReloadCurtain(this.app, view);
 				const position = preserveReadingPosition(this.app, view);
 				try {

@@ -489,3 +489,30 @@ describe('Obsidian PDF in-place integration', () => {
 		expect(set).not.toHaveBeenCalled();
 	});
 });
+
+it('redraws a page natively instead of reloading the PDF when a zoom re-renders it mid-refresh', async () => {
+	const f = makeViewer();
+	const reset = vi.fn();
+	Object.assign(f.page, { reset });
+	const zoomedCanvas = { ...f.canvas, width: 1200, height: 1600 };
+	const bytes = new Uint8Array([2]);
+	f.library.getDocument.mockImplementationOnce(({ data }: { data: Uint8Array }) => {
+		const document = {
+			numPages: 1,
+			getPage: vi.fn(async () => ({
+				rotate: 0, revision: data[0],
+				// pdf.js swaps the page canvas for a zoomed one while ours is drawing.
+				render: vi.fn(() => ({ promise: Promise.resolve().then(() => { f.page.canvas = zoomedCanvas; }) })),
+			})),
+		};
+		const task = { promise: Promise.resolve(document), destroy: vi.fn(async () => {}) };
+		f.tasks.push(task);
+		return task;
+	});
+	const token = await f.view.prepareInPlacePdfWrite(bytes);
+	f.save(bytes);
+	expect(await f.view.refreshAnnotationsInPlace(bytes, [0], token!)).toBe('refreshed');
+	expect(reset).toHaveBeenCalledOnce();
+	expect(f.page.pdfPage).toMatchObject({ revision: 2 });
+	expect(f.pdfViewer.forceRendering).toHaveBeenCalled();
+});

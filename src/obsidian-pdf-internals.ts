@@ -16,6 +16,7 @@ import { watchPdfDocumentRetirement } from './pdf-document-retirement';
 import type { HighlightTarget } from './annotate';
 import {
 	fingerprintPdfBytes,
+	PdfPageRerenderedError,
 	refreshPageCanvas,
 	refreshPageAnnotationLayer,
 	shouldSuppressPdfViewReload,
@@ -754,6 +755,7 @@ async function applyPdfJsDocumentRefresh(options: {
 		if (updatedDocument.numPages !== livePdfViewer.pagesCount) return 'unavailable';
 
 		const refreshIndexes = new Set(pageIndexes);
+		const rerenderedPages: PdfPageViewLike[] = [];
 		for (const pageIndex of refreshIndexes) {
 			if (!isCurrent()) return 'superseded';
 			if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= updatedDocument.numPages) {
@@ -769,11 +771,23 @@ async function applyPdfJsDocumentRefresh(options: {
 						? (preview.getRaster?.(pageIndex, pageView, updatedPage) ??
 							await preview.waitForRaster?.(pageIndex, pageView, updatedPage) ?? null)
 						: null;
-					await refreshPageCanvas(pageView, updatedPage, isCurrent, raster);
+					try {
+						await refreshPageCanvas(pageView, updatedPage, isCurrent, raster);
+					} catch (error) {
+						// A zoom re-rendered this page from the old document while we drew
+						// it. Falling back to a full PDF reload is slow on iPad and drops
+						// the zoom; a native redraw of this one page from the new document
+						// (reset below, then forceRendering) is enough.
+						if (!(error instanceof PdfPageRerenderedError) || typeof pageView.reset !== 'function') throw error;
+						rerenderedPages.push(pageView);
+					}
 					if (!isCurrent()) return 'superseded';
 				}
 				await refreshPageAnnotationLayer(pageView, updatedPage);
 				if (!isCurrent()) return 'superseded';
+				if (rerenderedPages.includes(pageView)) {
+					pageView.reset!({ keepAnnotationLayer: true, keepAnnotationEditorLayer: true, keepXfaLayer: true, keepTextLayer: true });
+				}
 				if (!skipCanvas && pageIndexes.includes(pageIndex) && pageView.detailView) {
 					if (typeof pageView.detailView.update !== 'function' || typeof livePdfViewer.forceRendering !== 'function') {
 						return 'unavailable';
