@@ -1,3 +1,5 @@
+import { diag } from './diagnostics-sink';
+
 /** Keeps horizontal touch drift out of a PDF viewport while its visible pages
  * fit. It samples the top, center, and bottom of the viewport and checks a
  * bounded neighborhood around those pages, never scanning the whole PDF. */
@@ -30,7 +32,9 @@ export function createPdfReadingLayout(initialView: PdfReadingLayoutView): PdfRe
 	let clippingAncestors: HTMLElement[] | null = null;
 	let touchPinchActive = false;
 	let pointerPinchActive = false;
-	const touchPointerIds = new Set<number>();
+	// Pointer id -> pointerdown time. pdf.js's pinch handler swallows pointerup
+	// while two fingers are down, so ids can outlive their gesture.
+	const touchPointerIds = new Map<number, number>();
 	let observedPages = new Set<HTMLElement>();
 	let observedPageContainer: HTMLElement | null = null;
 	let observedScrollParent: HTMLElement | null = null;
@@ -67,10 +71,14 @@ export function createPdfReadingLayout(initialView: PdfReadingLayoutView): PdfRe
 		const wasLocked = scrollEl.classList.contains(HORIZONTAL_STABLE_CLASS);
 		if (locked === wasLocked) return;
 		scrollEl.classList.toggle(HORIZONTAL_STABLE_CLASS, locked);
+		diag('h-lock', `${locked ? 'on' : 'off'}, scrollLeft ${Math.round(scrollEl.scrollLeft)}`);
 		// A prior wide page can leave a horizontal offset behind. Return to the
 		// left edge only once when entering the fit state; never reset during a
 		// normal vertical scroll.
-		if (locked && scrollEl.scrollLeft !== 0) scrollEl.scrollLeft = 0;
+		if (locked && scrollEl.scrollLeft !== 0) {
+			diag('h-lock', `reset scrollLeft ${Math.round(scrollEl.scrollLeft)} -> 0`);
+			scrollEl.scrollLeft = 0;
+		}
 	};
 
 	const visiblePages = (): { page: HTMLElement; rect: DOMRect }[] => {
@@ -219,7 +227,7 @@ export function createPdfReadingLayout(initialView: PdfReadingLayoutView): PdfRe
 	const onScroll = () => scheduleRefresh();
 	const onPointerDown = (event: PointerEvent) => {
 		if (event.pointerType !== 'touch') return;
-		touchPointerIds.add(event.pointerId);
+		touchPointerIds.set(event.pointerId, event.timeStamp);
 		if (touchPointerIds.size > 1) {
 			pointerPinchActive = true;
 			setHorizontalLock(false);
@@ -231,6 +239,11 @@ export function createPdfReadingLayout(initialView: PdfReadingLayoutView): PdfRe
 		if (touchPointerIds.size <= 1) schedulePinchRecheck();
 	};
 	const onTouchStart = (event: TouchEvent) => {
+		if (event.touches.length === event.changedTouches.length) {
+			// No finger was already down: ids from earlier gestures are stale.
+			for (const [id, downAt] of touchPointerIds) if (event.timeStamp - downAt > 250) touchPointerIds.delete(id);
+			pointerPinchActive = touchPointerIds.size > 1;
+		}
 		if (event.touches.length > 1) {
 			touchPinchActive = true;
 			setHorizontalLock(false);

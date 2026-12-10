@@ -32,6 +32,9 @@ describe('DiagnosticsLog', () => {
 		log.record('save', 'a|b');
 		expect(log.hasUnsavedEntries).toBe(true);
 		expect(log.format([])).toContain('a\\|b');
+		// Formatting alone is not saving: a failed write must be retried.
+		expect(log.hasUnsavedEntries).toBe(true);
+		log.markSaved();
 		expect(log.hasUnsavedEntries).toBe(false);
 		log.stop();
 		expect(log.isRecording).toBe(false);

@@ -13,6 +13,7 @@ import type { App, TFile, WorkspaceLeaf } from 'obsidian';
 import type { PdfBox, PdfViewportLike } from './geometry';
 import { retainPdfDocument, type PdfPageConsumers } from './pdf-document-lifetime';
 import { watchPdfDocumentRetirement } from './pdf-document-retirement';
+import { diag } from './diagnostics-sink';
 import type { HighlightTarget } from './annotate';
 import {
 	fingerprintPdfBytes,
@@ -64,6 +65,13 @@ export interface PdfInternalNavigationWatcher {
 	isCurrent(): boolean;
 	restore(position: PdfReturnPosition): boolean;
 	dispose(): void;
+}
+
+/** PDF.js 'scalechanging' payload: presetValue is set for named scales
+ * such as 'page-width'. */
+export interface PdfScaleChangingEvent {
+	scale?: number;
+	presetValue?: string;
 }
 
 export interface ActivePdfView {
@@ -167,7 +175,7 @@ export interface ActivePdfView {
 	/** Subscribe to PDF.js page/scale events for keeping pending overlays synced. */
 	watchPageRenderEvents?(
 		onPageRendered: (pageIndex: number) => void,
-		onScaleChanging?: () => void,
+		onScaleChanging?: (event?: PdfScaleChangingEvent) => void,
 	): (() => void) | null;
 	watchCanvasBudget?(): (() => void) | undefined;
 	cancelInPlacePdfWrite(token: InPlacePdfWriteToken): void;
@@ -202,9 +210,11 @@ interface PdfJsPageView {
 }
 
 interface PdfAnnotationEventBus {
-	_on(name: string, callback: (event: { pageNumber?: number; source?: { id?: number } }) => void): void;
-	_off(name: string, callback: (event: { pageNumber?: number; source?: { id?: number } }) => void): void;
+	_on(name: string, callback: (event: PdfBusEvent) => void): void;
+	_off(name: string, callback: (event: PdfBusEvent) => void): void;
 }
+
+type PdfBusEvent = { pageNumber?: number; source?: { id?: number } } & PdfScaleChangingEvent;
 
 interface PdfJsDocumentLike {
 	numPages: number;
@@ -525,6 +535,7 @@ function installInPlaceReloadGuard(view: RawPdfView, app: App): InPlacePdfViewSt
 		const expectation = activeState.latestExpectation;
 		if (file !== this.file || !expectation || expectation.writeId !== activeState.latestWriteId ||
 			(!expectation.writePending && (eventAt < expectation.startedAt || eventAt - expectation.startedAt > IN_PLACE_EVENT_WINDOW_MS))) {
+			diag('reload', `file changed outside a plugin write: ${file.path}`);
 			return continueWithNormalReload(activeState, file);
 		}
 
@@ -563,6 +574,7 @@ function installInPlaceReloadGuard(view: RawPdfView, app: App): InPlacePdfViewSt
 					markNotificationForRecheck(activeState);
 					return;
 				}
+				diag('reload', `saved file could not be verified: ${file.path}`);
 				return continueWithNormalReload(activeState, file);
 			}
 			if (!isCurrent()) return;
@@ -579,6 +591,7 @@ function installInPlaceReloadGuard(view: RawPdfView, app: App): InPlacePdfViewSt
 				now: eventAt,
 				windowMs: IN_PLACE_EVENT_WINDOW_MS,
 			})) return;
+			diag('reload', `file differs from the plugin's last write: ${file.path}`);
 			return continueWithNormalReload(activeState, file);
 		})();
 	};
@@ -709,6 +722,7 @@ async function applyPdfJsDocumentRefresh(options: {
 	skipCanvas?: boolean;
 }): Promise<InPlaceRefreshResult> {
 	const { view, state, bytes, pageIndexes, isCurrent, preview, skipCanvas = false } = options;
+	const rerenderedPages: PdfPageViewLike[] = [];
 	state.activeRefreshes++;
 	try {
 		const library = getPdfJsLibrary(view);
@@ -755,7 +769,6 @@ async function applyPdfJsDocumentRefresh(options: {
 		if (updatedDocument.numPages !== livePdfViewer.pagesCount) return 'unavailable';
 
 		const refreshIndexes = new Set(pageIndexes);
-		const rerenderedPages: PdfPageViewLike[] = [];
 		for (const pageIndex of refreshIndexes) {
 			if (!isCurrent()) return 'superseded';
 			if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= updatedDocument.numPages) {
@@ -783,11 +796,20 @@ async function applyPdfJsDocumentRefresh(options: {
 					}
 					if (!isCurrent()) return 'superseded';
 				}
-				await refreshPageAnnotationLayer(pageView, updatedPage);
-				if (!isCurrent()) return 'superseded';
 				if (rerenderedPages.includes(pageView)) {
-					pageView.reset!({ keepAnnotationLayer: true, keepAnnotationEditorLayer: true, keepXfaLayer: true, keepTextLayer: true });
+					// Same shape as PDF.js's own zoom update: keep the visible canvas and
+					// zoom tiles until the redraw lands, and let its draw rebuild the
+					// annotation layer from the new page rather than racing it.
+					pageView.pdfPage = updatedPage;
+					pageView.pdfPageRotate = updatedPage.rotate;
+					pageView.reset!({
+						keepAnnotationLayer: false, keepAnnotationEditorLayer: true, keepXfaLayer: true, keepTextLayer: true,
+						keepCanvasWrapper: true, preserveDetailViewState: true,
+					});
+				} else {
+					await refreshPageAnnotationLayer(pageView, updatedPage);
 				}
+				if (!isCurrent()) return 'superseded';
 				if (!skipCanvas && pageIndexes.includes(pageIndex) && pageView.detailView) {
 					if (typeof pageView.detailView.update !== 'function' || typeof livePdfViewer.forceRendering !== 'function') {
 						return 'unavailable';
@@ -811,6 +833,10 @@ async function applyPdfJsDocumentRefresh(options: {
 		await retireObsoleteDocuments(state, viewerApplication, livePdfViewer, 1);
 		return isCurrent() ? 'refreshed' : 'superseded';
 	} finally {
+		// A page reset above must not stay blank when a newer save supersedes this one.
+		if (rerenderedPages.length) {
+			try { getLivePdfViewer(view).forceRendering?.(); } catch { /* The view is closing. */ }
+		}
 		state.activeRefreshes--;
 		state.retirement?.schedule();
 	}
@@ -1421,7 +1447,7 @@ function buildPdfView(leaf: WorkspaceLeaf, app: App): ActivePdfView | null {
 
 		watchPageRenderEvents(
 			onPageRendered: (pageIndex: number) => void,
-			onScaleChanging?: () => void,
+			onScaleChanging?: (event?: PdfScaleChangingEvent) => void,
 		): (() => void) | null {
 			const application = view.viewer?.child?.pdfViewer;
 			const bus = application?.eventBus;
@@ -1433,9 +1459,9 @@ function buildPdfView(leaf: WorkspaceLeaf, app: App): ActivePdfView | null {
 					onPageRendered(pageNumber - 1);
 				}
 			};
-			const handleScaleChanging = () => {
+			const handleScaleChanging = (event: PdfBusEvent) => {
 				if (view.file !== file) return;
-				onScaleChanging?.();
+				onScaleChanging?.({ scale: event?.scale, presetValue: event?.presetValue });
 			};
 			bus._on('pagerendered', handleRendered);
 			bus._on('scalechanging', handleScaleChanging);
@@ -1494,6 +1520,7 @@ function buildPdfView(leaf: WorkspaceLeaf, app: App): ActivePdfView | null {
 			if (!state || state.disposed) return;
 			const file = view.file;
 			if (!file) return;
+			diag('reload', `forced: ${file.path}`);
 			await Promise.resolve(continueWithNormalReload(state, file, true));
 		},
 

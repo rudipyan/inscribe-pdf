@@ -156,8 +156,12 @@ oracle instead of a reimplemented transform.
 - **Pinch-zoom flicker and page-jumping on iOS are not this plugin's.** Confirmed by the
   cleanest possible control: with Study PDF fully disabled, an iPhone still flickers each
   page blank while pdf.js re-rasterises at the new scale, and still sometimes lands on a
-  different page. Don't re-investigate from inside the plugin — it registers no zoom,
-  scale or resize listener at all, and the reload curtain only ever appears on writes.
+  different page. That control predates later modules: the plugin now does listen to
+  `scalechanging` (note markers, selected-annotation outline, pending overlays, iOS canvas
+  budget) and toggles `overflow-x`/`scrollLeft` in `pdf-reading-layout.ts`, so a jump seen
+  *with* the plugin enabled needs the same disabled-plugin control again before blaming
+  pdf.js. Record it with the "Start or stop recording diagnostics" command, which logs
+  zoom events (with `presetValue`), scroll jumps, `h-lock` toggles, reloads and stalls.
   (The multi-touch guard in the pointer handlers is still worth having: a pinch used to be
   read as two taps, which re-parsed the whole PDF twice per gesture and could pop a spurious
   popup. That is a real fix, but it is not a fix for the flicker.)

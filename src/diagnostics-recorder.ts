@@ -1,21 +1,26 @@
 // Feeds a DiagnosticsLog from a live Obsidian window: main-thread stalls,
-// settled zoom changes, and single scroll events that jump far (the "snaps back"
+// every zoom event (combined per frame), and single scroll events that jump far (the "snaps back"
 // symptom). Only runs while recording is on.
-import type { ActivePdfView } from './obsidian-pdf-internals';
+import type { ActivePdfView, PdfScaleChangingEvent } from './obsidian-pdf-internals';
 import type { DiagnosticsLog } from './diagnostics-log';
 
 const STALL_THRESHOLD_MS = 200;
-const ZOOM_SETTLE_MS = 400;
 
 export class DiagnosticsRecorder {
 	private frame = 0;
 	private lastFrameAt = 0;
-	private readonly watched = new Map<HTMLElement, { file: unknown; dispose: () => void }>();
+	private readonly watched = new Map<HTMLElement, { file: unknown; scroller: HTMLElement | null; dispose: () => void }>();
 
 	constructor(private readonly log: DiagnosticsLog, private readonly win: Window) {}
 
+	private readonly onVisibility = () => {
+		// Returning from the background is not a freeze.
+		this.lastFrameAt = this.win.performance.now();
+	};
+
 	start(): void {
 		this.stop();
+		this.win.document.addEventListener('visibilitychange', this.onVisibility);
 		this.lastFrameAt = this.win.performance.now();
 		const tick = (at: number) => {
 			if (!this.log.isRecording) return;
@@ -33,6 +38,7 @@ export class DiagnosticsRecorder {
 	stop(): void {
 		if (this.frame) this.win.cancelAnimationFrame(this.frame);
 		this.frame = 0;
+		this.win.document.removeEventListener('visibilitychange', this.onVisibility);
 		for (const { dispose } of this.watched.values()) dispose();
 		this.watched.clear();
 	}
@@ -43,13 +49,13 @@ export class DiagnosticsRecorder {
 		const live = new Set(views.map((view) => view.containerEl));
 		for (const [container, state] of this.watched) {
 			const view = views.find((candidate) => candidate.containerEl === container);
-			if (live.has(container) && view?.file === state.file) continue;
+			if (live.has(container) && view?.file === state.file && view?.getPdfScrollElement() === state.scroller) continue;
 			state.dispose();
 			this.watched.delete(container);
 		}
 		for (const view of views) {
 			if (this.watched.has(view.containerEl)) continue;
-			this.watched.set(view.containerEl, { file: view.file, dispose: this.watchView(view) });
+			this.watched.set(view.containerEl, { file: view.file, scroller: view.getPdfScrollElement(), dispose: this.watchView(view) });
 			this.log.record('view', `${view.file.path}, page ${safe(() => view.getCurrentPageNumber())}, scale ${scaleOf(view)}`);
 		}
 	}
@@ -58,8 +64,9 @@ export class DiagnosticsRecorder {
 		const scroller = view.getPdfScrollElement();
 		let lastTop = scroller?.scrollTop ?? 0;
 		let lastLeft = scroller?.scrollLeft ?? 0;
-		let lastScale = scaleOf(view);
-		let zoomTimer = 0;
+		let zoomFrame = 0;
+		let zoomEvents = 0;
+		let lastEvent: PdfScaleChangingEvent | undefined;
 		const onScroll = () => {
 			if (!scroller) return;
 			const dy = scroller.scrollTop - lastTop;
@@ -70,18 +77,24 @@ export class DiagnosticsRecorder {
 			lastTop = scroller.scrollTop;
 			lastLeft = scroller.scrollLeft;
 		};
-		const onScaleChanging = () => {
-			this.win.clearTimeout(zoomTimer);
-			zoomTimer = this.win.setTimeout(() => {
-				const scale = scaleOf(view);
-				if (scale !== lastScale) this.log.record('zoom', `${lastScale} -> ${scale}, page ${safe(() => view.getCurrentPageNumber())}`);
-				lastScale = scale;
-			}, ZOOM_SETTLE_MS);
+		// Every zoom event, combined once per frame, so a pinch that snaps
+		// back within a moment still shows both steps and any named preset.
+		const onScaleChanging = (event?: PdfScaleChangingEvent) => {
+			lastEvent = event;
+			zoomEvents++;
+			if (zoomFrame) return;
+			zoomFrame = this.win.requestAnimationFrame(() => {
+				zoomFrame = 0;
+				const scale = typeof lastEvent?.scale === 'number' ? lastEvent.scale.toFixed(3) : scaleOf(view);
+				const preset = lastEvent?.presetValue ? `, preset ${lastEvent.presetValue}` : '';
+				this.log.record('zoom', `scale ${scale}${preset}, ${zoomEvents} event(s), page ${safe(() => view.getCurrentPageNumber())}`);
+				zoomEvents = 0;
+			});
 		};
 		scroller?.addEventListener('scroll', onScroll, { passive: true });
 		const unwatch = view.watchPageRenderEvents?.(() => {}, onScaleChanging) ?? null;
 		return () => {
-			this.win.clearTimeout(zoomTimer);
+			if (zoomFrame) this.win.cancelAnimationFrame(zoomFrame);
 			scroller?.removeEventListener('scroll', onScroll);
 			unwatch?.();
 		};

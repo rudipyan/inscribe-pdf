@@ -1,3 +1,5 @@
+import { diag } from './diagnostics-sink';
+
 export interface BudgetedPageView {
 	id?: number;
 	renderingState?: number;
@@ -39,6 +41,7 @@ export function enforcePdfCanvasBudget(
 	for (const { page, bytes } of candidates) {
 		if (total <= budget) break;
 		page.reset?.({ keepAnnotationLayer: true, keepAnnotationEditorLayer: true, keepXfaLayer: true, keepTextLayer: true });
+		diag('canvas', `released page ${page.id ?? '?'} (${Math.round(bytes / 1048576)} MB) to stay under budget`);
 		total -= bytes;
 	}
 }

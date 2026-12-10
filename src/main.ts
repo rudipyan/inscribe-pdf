@@ -115,6 +115,7 @@ import { createPdfReadingLayout, type PdfReadingLayoutController } from './pdf-r
 import { TwoFingerTapDetector, type TouchContact } from './two-finger-tap';
 import { DiagnosticsLog } from './diagnostics-log';
 import { DiagnosticsRecorder } from './diagnostics-recorder';
+import { diag, setDiagnosticsSink } from './diagnostics-sink';
 import {
 	clearPdfReadingAppearance,
 	setPdfReadingAppearance,
@@ -205,6 +206,10 @@ interface PendingStylusTouch {
 }
 
 const DIAGNOSTICS_LOG_PATH = 'Inscribe PDF diagnostics.md';
+/** A pointer id older than this at the start of a fresh touch gesture belongs
+ * to an earlier gesture whose pointerup never arrived. */
+const STALE_POINTER_MS = 250;
+const CLEAN_VIEW_HINT = 'Clean view. Tap with two fingers (or press Esc) to bring the toolbars back.';
 
 interface PdfFocusModeState {
 	containerEl: HTMLElement;
@@ -562,7 +567,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 	 * read as a tap and trigger a full check, which re-reads and re-parses the
 	 * whole PDF. On a large document that is a long main-thread block landing
 	 * exactly while pdf.js is re-rasterising and re-anchoring scroll position. */
-	private activePointers = new Set<number>();
+	private activePointers = new Map<number, number>();
 	/** Touch identifiers are tracked separately because iOS Pencil is read from
 	 * Touch Events while its compatibility Pointer Events are intentionally
 	 * ignored. This keeps a second finger latched until every contact is up. */
@@ -787,9 +792,6 @@ export default class PdfHighlighterPlugin extends Plugin {
 			name: 'Save diagnostics log to vault',
 			callback: () => { void this.saveDiagnosticsLog(true); },
 		});
-		this.registerEvent(this.app.workspace.on('layout-change', () => {
-			if (this.diagnostics.isRecording) this.diagnosticsRecorder?.syncViews(getAllPdfViews(this.app));
-		}));
 
 		this.addCommand({
 			id: 'redo-pdf-annotation',
@@ -928,7 +930,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 			if (Platform.isIosApp && evt.pointerType === 'pen') return;
 			this.cancelledPencilPointerIds.delete(evt.pointerId);
 			this.lastNonMousePointerAt = performance.now();
-			this.activePointers.add(evt.pointerId);
+			this.activePointers.set(evt.pointerId, evt.timeStamp);
 			if (this.activePointers.size > 1 || this.pencilGesture || (Platform.isIosApp && this.pendingStylusTouch)) {
 				this.selectionGestureGeneration++;
 				this.selectionAtPress = null;
@@ -1683,17 +1685,26 @@ export default class PdfHighlighterPlugin extends Plugin {
 			return;
 		}
 		this.diagnostics.start();
+		setDiagnosticsSink((kind, detail) => this.diagnostics.record(kind, detail));
 		this.diagnosticsRecorder = new DiagnosticsRecorder(this.diagnostics, window);
 		this.diagnosticsRecorder.start();
-		// Autosave so a log survives the app being force-quit after a freeze.
+		const syncViews = () => {
+			// A PDF that is still loading throws here; it is picked up next time.
+			try { this.diagnosticsRecorder?.syncViews(getAllPdfViews(this.app)); } catch { /* Retried below. */ }
+		};
+		syncViews();
+		// Re-attach often so a newly opened or reloaded PDF is never missed, and
+		// autosave so a log survives the app being force-quit after a freeze.
+		let ticks = 0;
 		this.diagnosticsAutosave = window.setInterval(() => {
-			if (this.diagnostics.hasUnsavedEntries) void this.saveDiagnosticsLog(false);
-		}, 30_000);
-		try { this.diagnosticsRecorder.syncViews(getAllPdfViews(this.app)); } catch { /* Views attach on the next layout change. */ }
+			syncViews();
+			if (++ticks % 15 === 0 && this.diagnostics.hasUnsavedEntries) void this.saveDiagnosticsLog(false);
+		}, 2000);
 		new Notice(`Inscribe PDF: recording diagnostics. Run the command again to stop; the log is saved to "${DIAGNOSTICS_LOG_PATH}".`);
 	}
 
 	private stopDiagnosticsRecorder() {
+		setDiagnosticsSink(null);
 		if (this.diagnosticsAutosave) window.clearInterval(this.diagnosticsAutosave);
 		this.diagnosticsAutosave = 0;
 		this.diagnosticsRecorder?.stop();
@@ -1707,8 +1718,12 @@ export default class PdfHighlighterPlugin extends Plugin {
 			`platform ${Platform.isIosApp ? 'iOS app' : Platform.isMobile ? 'mobile' : 'desktop'}, ${window.innerWidth}x${window.innerHeight} @${window.devicePixelRatio}x`,
 			`recording ${this.diagnostics.isRecording ? 'on' : 'off'}`,
 		];
+		// Obsidian re-indexes the note after each write; mark it so a stall
+		// right after can be discounted.
+		this.diagnostics.record('autosave', 'writing log');
 		try {
 			await this.app.vault.adapter.write(DIAGNOSTICS_LOG_PATH, this.diagnostics.format(header));
+			this.diagnostics.markSaved();
 			if (announce) new Notice(`Inscribe PDF: diagnostics saved to "${DIAGNOSTICS_LOG_PATH}".`);
 		} catch (error) {
 			if (announce) new Notice(`Inscribe PDF: could not save diagnostics -- ${(error as Error).message}`);
@@ -1722,24 +1737,29 @@ export default class PdfHighlighterPlugin extends Plugin {
 	private bindTwoFingerCleanViewTap(binding: Component, ownerDocument: Document) {
 		const detector = new TwoFingerTapDetector();
 		let targetView: ActivePdfView | null = null;
+		let lastStylusAt = -Infinity;
 		const contacts = (list: TouchList): TouchContact[] => Array.from(list, (touch) => ({
 			id: touch.identifier, x: touch.clientX, y: touch.clientY, stylus: touch.touchType === 'stylus',
 		}));
+		const noteStylus = (evt: TouchEvent) => {
+			if (Array.from(evt.changedTouches).some((touch) => touch.touchType === 'stylus')) lastStylusAt = evt.timeStamp;
+		};
 		const pdfViewForTarget = (target: EventTarget | null): ActivePdfView | null => {
-			if (!isDomNode(target)) return null;
+			// Cheap DOM check first: this runs for every touch anywhere in Obsidian.
+			if (!isDomNode(target) || !target.instanceOf(Element) || !target.closest('.pdf-viewer-container')) return null;
 			try {
-				return getAllPdfViews(this.app).find((view) => {
-					const scroller = view.getPdfScrollElement();
-					return Boolean(scroller?.contains(target));
-				}) ?? null;
+				return getAllPdfViews(this.app).find((view) => Boolean(view.getPdfScrollElement()?.contains(target))) ?? null;
 			} catch {
 				return null;
 			}
 		};
 		const options = { passive: true, capture: true };
 		binding.registerDomEvent(ownerDocument, 'touchstart', (evt) => {
+			noteStylus(evt);
 			if (evt.touches.length === evt.changedTouches.length) {
-				// First contact(s) of a new gesture: only taps on the pages count.
+				// No finger was already down: a new gesture. Forget pointer ids a
+				// pinch left behind, and only judge taps that start on the pages.
+				this.pruneStalePointers(evt.timeStamp);
 				detector.reset();
 				targetView = pdfViewForTarget(evt.target);
 			}
@@ -1749,13 +1769,17 @@ export default class PdfHighlighterPlugin extends Plugin {
 		binding.registerDomEvent(ownerDocument, 'touchmove', (evt) => {
 			if (targetView) detector.move(contacts(evt.changedTouches));
 		}, options);
-		const finish = (evt: TouchEvent) => {
+		const finish = (evt: TouchEvent, cancelled: boolean) => {
+			noteStylus(evt);
 			if (!targetView) return;
-			const recognised = detector.end(contacts(evt.changedTouches), evt.timeStamp);
+			const recognised = detector.end(contacts(evt.changedTouches), evt.timeStamp, cancelled);
 			if (evt.touches.length > 0) return;
 			const view = targetView;
 			targetView = null;
+			this.diagnostics.record('two-finger', recognised ? 'tap' : 'not a tap');
 			if (!recognised || this.isUnloading) return;
+			// A resting hand between Pencil strokes is not a request for clean view.
+			if (evt.timeStamp - lastStylusAt < 1000) return;
 			if (this.activePopup?.el.ownerDocument === ownerDocument || this.pencilGesture) return;
 			const toolbarRight = view.getToolbarRightElement();
 			const toolbar = toolbarRight ? this.annotationToolbars.get(toolbarRight)?.toolbar : undefined;
@@ -1763,8 +1787,8 @@ export default class PdfHighlighterPlugin extends Plugin {
 			if (!toolbar || !live) return;
 			this.togglePdfFocusMode(live, toolbar, true);
 		};
-		binding.registerDomEvent(ownerDocument, 'touchend', finish, options);
-		binding.registerDomEvent(ownerDocument, 'touchcancel', finish, options);
+		binding.registerDomEvent(ownerDocument, 'touchend', (evt) => finish(evt, false), options);
+		binding.registerDomEvent(ownerDocument, 'touchcancel', (evt) => finish(evt, true), options);
 	}
 
 	private togglePdfFocusMode(pdfView: ActivePdfView, toolbar: AnnotationToolbar, clean = false) {
@@ -1778,9 +1802,11 @@ export default class PdfHighlighterPlugin extends Plugin {
 				current.leafEl.classList.add('study-pdf-clean');
 				ownerDocument.body?.classList.add('study-pdf-clean-active');
 				this.refreshNativePageWidthAfterLayout(pdfView.containerEl, pdfView.file);
+				new Notice(CLEAN_VIEW_HINT, 2500);
 				return;
 			}
-			this.exitPdfFocusMode(ownerDocument, true);
+			// A touch exit must not refocus an editor elsewhere and raise the keyboard.
+			this.exitPdfFocusMode(ownerDocument, !clean);
 			return;
 		}
 		this.preparePdfForLayoutChange(pdfView);
@@ -1807,6 +1833,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 		if (clean) {
 			leafEl.classList.add('study-pdf-clean');
 			ownerDocument.body?.classList.add('study-pdf-clean-active');
+			new Notice(CLEAN_VIEW_HINT, 2500);
 		}
 		this.pdfFocusModes.set(ownerDocument, state);
 		this.watchPdfFocusToolbar(ownerDocument, state);
@@ -2220,7 +2247,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 			const state = toolbarRight ? this.annotationToolbars.get(toolbarRight) : undefined;
 			// On macOS and iPadOS hardware keyboards, preserve the first-Escape
 			// behavior: leave annotation mode before the next Escape exits reading mode.
-			if (isAppleShortcutPlatform && state?.highlighting) {
+			if (isAppleShortcutPlatform && state?.highlighting && !focusState?.clean) {
 				this.consumeKeyboardEvent(event);
 				this.setAnnotationMode(pdfView, state, false);
 				return;
@@ -2500,6 +2527,17 @@ export default class PdfHighlighterPlugin extends Plugin {
 	 * Note the ids are dropped defensively: iOS swallows the pointerdown of a tap
 	 * while a selection is up (see the pointerdown listener), so an id can be
 	 * absent here without anything being wrong. */
+	/** pdf.js's pinch handler stops pointerup/pointercancel on the scroller
+	 * while two fingers are down, so a pinch can leave an id here that never
+	 * lifts; it would latch every later single tap as multi-touch. When a touch
+	 * gesture starts with no finger already down, drop ids from earlier gestures. */
+	private pruneStalePointers(gestureStartedAt: number) {
+		for (const [pointerId, downAt] of this.activePointers) {
+			if (gestureStartedAt - downAt > STALE_POINTER_MS) this.activePointers.delete(pointerId);
+		}
+		if (this.activePointers.size === 0 && !this.hasActiveTouchContacts()) this.isMultiTouchGesture = false;
+	}
+
 	private releasePointer(pointerId: number): boolean {
 		this.activePointers.delete(pointerId);
 		if (!this.isMultiTouchGesture) return false;
@@ -4355,9 +4393,12 @@ export default class PdfHighlighterPlugin extends Plugin {
 			} catch { stop(); return; }
 			warming = true;
 			const request = generation;
+			const warmStarted = performance.now();
+			diag('prewarm', `start ${file.path}`);
 			void sessions.warmSession(file, () => !cancelled && generation === request && canWarm() && !selecting())
 				.then((warmed) => {
 					warming = false;
+					diag('prewarm', `${warmed ? 'done' : 'cancelled'} in ${Math.round(performance.now() - warmStarted)}ms`);
 					if (cancelled) return;
 					if (warmed === false && canWarm()) schedule();
 					else stop();

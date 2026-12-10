@@ -75,7 +75,7 @@ function fixture() {
 
 it('bypasses every geometry/style read throughout pinch and rechecks after it ends', () => {
  const f = fixture(); f.flush(); f.page.getBoundingClientRect.mockClear(); f.scroll.getBoundingClientRect.mockClear(); f.style.mockClear();
- f.listeners.get('touchstart')!({ touches: [{}, {}] });
+ f.listeners.get('touchstart')!({ touches: [{}, {}], changedTouches: [{}, {}] });
  f.listeners.get('scroll')!({}); f.flush();
  expect(f.page.getBoundingClientRect).not.toHaveBeenCalled(); expect(f.scroll.getBoundingClientRect).not.toHaveBeenCalled(); expect(f.style).not.toHaveBeenCalled();
  expect(f.classes.size).toBe(0);
@@ -150,4 +150,17 @@ it('moves listeners and observations to a replacement scroller and releases ever
 	expect(next.listeners.size).toBe(0); expect(next.classes.size).toBe(0);
 	expect(f.windowListeners.size).toBe(0); expect(f.frames.size).toBe(0);
 	for (const observer of [...f.resizeObservers, ...f.mutationObservers]) expect(observer.observed.size).toBe(0);
+});
+
+it('forgets pointer ids a pinch swallowed once a fresh touch gesture starts', () => {
+	const f = fixture(); f.flush(); expect(f.classes.size).toBe(1);
+	// pdf.js stops both pointerups during the pinch; only touchend arrives.
+	for (const pointerId of [1, 2]) f.listeners.get('pointerdown')!({ pointerType: 'touch', pointerId, timeStamp: 0 });
+	f.listeners.get('touchend')!({ touches: [] }); f.flush(); f.flush(); f.flush();
+	// The next one-finger scroll is not a pinch and must not unlock.
+	f.listeners.get('touchstart')!({ touches: [{}], changedTouches: [{}], timeStamp: 1000 });
+	f.listeners.get('pointerdown')!({ pointerType: 'touch', pointerId: 3, timeStamp: 1000 });
+	f.listeners.get('scroll')!({}); f.flush();
+	expect(f.classes.size).toBe(1);
+	f.controller.dispose();
 });

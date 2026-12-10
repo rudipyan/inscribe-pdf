@@ -54,9 +54,13 @@ export class DiagnosticsLog {
 		this.changedSinceSave = true;
 	}
 
+	/** Call once the formatted log has actually been written. */
+	markSaved(): void {
+		this.changedSinceSave = false;
+	}
+
 	/** Markdown note body. */
 	format(header: readonly string[]): string {
-		this.changedSinceSave = false;
 		const lines = ['# Inscribe PDF diagnostics', '', ...header.map((line) => `- ${line}`)];
 		if (this.dropped) lines.push(`- ${this.dropped} older entries dropped`);
 		lines.push('', '| ms | kind | detail |', '| ---: | --- | --- |');

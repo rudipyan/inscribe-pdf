@@ -61,7 +61,7 @@ it.each(['Select', 'unchanged', 'stale', 'multitouch'])('does not commit a %s na
  if (reason === 'Select') f.plugin.annotationToolbars.get(f.right).highlighting = false;
  if (reason === 'unchanged') { f.selection.focusOffset = 3; f.plugin.selectionAtPress.text = f.selection.toString(); }
  if (reason === 'stale') f.plugin.isCapturedPdfCurrent.mockReturnValue(false);
- if (reason === 'multitouch') { f.plugin.activePointers.add(1); f.plugin.activePointers.add(2); f.plugin.isMultiTouchGesture = true; }
+ if (reason === 'multitouch') { f.plugin.activePointers.set(1, 0); f.plugin.activePointers.set(2, 0); f.plugin.isMultiTouchGesture = true; }
  await f.release(); await vi.runAllTimersAsync(); expect(f.plugin.performHighlight).not.toHaveBeenCalled();
 });
 

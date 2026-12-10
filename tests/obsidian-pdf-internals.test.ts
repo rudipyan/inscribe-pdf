@@ -512,7 +512,26 @@ it('redraws a page natively instead of reloading the PDF when a zoom re-renders 
 	const token = await f.view.prepareInPlacePdfWrite(bytes);
 	f.save(bytes);
 	expect(await f.view.refreshAnnotationsInPlace(bytes, [0], token!)).toBe('refreshed');
-	expect(reset).toHaveBeenCalledOnce();
+	// Keep the visible canvas and the zoom tiles; let pdf.js rebuild the
+	// annotation layer from the new page instead of racing it.
+	expect(reset).toHaveBeenCalledExactlyOnceWith({
+		keepAnnotationLayer: false, keepAnnotationEditorLayer: true, keepXfaLayer: true, keepTextLayer: true,
+		keepCanvasWrapper: true, preserveDetailViewState: true,
+	});
+	expect(f.page.annotationLayer.render).not.toHaveBeenCalled();
+	expect(f.page.detailView.update).toHaveBeenCalledWith({ underlyingViewUpdated: true });
 	expect(f.page.pdfPage).toMatchObject({ revision: 2 });
 	expect(f.pdfViewer.forceRendering).toHaveBeenCalled();
+});
+
+it('redraws natively instead of painting into a canvas pdf.js is still drawing', async () => {
+	const f = makeViewer();
+	const reset = vi.fn();
+	Object.assign(f.page, { reset, renderingState: 1 });
+	const bytes = new Uint8Array([2]);
+	const token = await f.view.prepareInPlacePdfWrite(bytes);
+	f.save(bytes);
+	expect(await f.view.refreshAnnotationsInPlace(bytes, [0], token!)).toBe('refreshed');
+	expect(reset).toHaveBeenCalledOnce();
+	expect(f.context.drawImage).not.toHaveBeenCalled();
 });

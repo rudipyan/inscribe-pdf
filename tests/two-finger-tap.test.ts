@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { TwoFingerTapDetector, TWO_FINGER_TAP_MAX_DURATION_MS, TWO_FINGER_TAP_MAX_TRAVEL_PX } from '../src/two-finger-tap';
+import { TwoFingerTapDetector, TWO_FINGER_TAP_MAX_DURATION_MS, TWO_FINGER_TAP_MAX_SPREAD_CHANGE_PX, TWO_FINGER_TAP_MAX_TRAVEL_PX } from '../src/two-finger-tap';
 
 const finger = (id: number, x: number, y: number) => ({ id, x, y, stylus: false });
 const pencil = (id: number, x: number, y: number) => ({ id, x, y, stylus: true });
@@ -24,6 +24,21 @@ describe('TwoFingerTapDetector', () => {
 		tap.start([finger(1, 100, 100), finger(2, 200, 100)], 0);
 		tap.move([finger(1, 100 - TWO_FINGER_TAP_MAX_TRAVEL_PX - 1, 100)]);
 		expect(tap.end([finger(1, 60, 100), finger(2, 240, 100)], 150)).toBe(false);
+	});
+
+	it('rejects a small pinch even when each finger stays within the tap slop', () => {
+		const tap = new TwoFingerTapDetector();
+		tap.start([finger(1, 100, 100), finger(2, 200, 100)], 0);
+		const step = TWO_FINGER_TAP_MAX_SPREAD_CHANGE_PX / 2 + 1;
+		tap.move([finger(1, 100 - step, 100), finger(2, 200 + step, 100)]);
+		expect(step).toBeLessThan(TWO_FINGER_TAP_MAX_TRAVEL_PX);
+		expect(tap.end([finger(1, 100 - step, 100), finger(2, 200 + step, 100)], 150)).toBe(false);
+	});
+
+	it('rejects a gesture the system cancelled, such as a rejected palm', () => {
+		const tap = new TwoFingerTapDetector();
+		tap.start([finger(1, 100, 100), finger(2, 200, 100)], 0);
+		expect(tap.end([finger(1, 100, 100), finger(2, 200, 100)], 100, true)).toBe(false);
 	});
 
 	it('rejects travel measured only at lift', () => {

@@ -45,6 +45,15 @@ describe('refreshPageCanvas', () => {
 		expect(f.context.drawImage).not.toHaveBeenCalled();
 	});
 
+	it('treats a page that pdf.js is still drawing as re-rendered', async () => {
+		const f = fixture();
+		Object.assign(f.pageView, { renderingState: 1 });
+		const render = vi.fn(() => ({ promise: Promise.resolve() }));
+		await expect(refreshPageCanvas(f.pageView, { rotate: 0, render }, () => true)).rejects.toBeInstanceOf(PdfPageRerenderedError);
+		expect(render).not.toHaveBeenCalled();
+		expect(f.context.drawImage).not.toHaveBeenCalled();
+	});
+
 	it('copies a completed preview raster without rendering the updated page again', async () => {
 		const f = fixture();
 		const render = vi.fn(() => ({ promise: Promise.resolve() }));

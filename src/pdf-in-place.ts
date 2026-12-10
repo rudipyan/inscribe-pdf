@@ -29,12 +29,17 @@ export interface PdfPageViewLike {
 	canvas?: HTMLCanvasElement | null;
 	_annotationCanvasMap?: Map<unknown, unknown> | null;
 	detailView?: { update?(options: { underlyingViewUpdated: boolean }): void } | null;
+	/** PDF.js RenderingStates: 0 initial, 1 running, 2 paused, 3 finished. */
+	renderingState?: number;
+	renderTask?: unknown;
 	/** Native PDF.js page reset; the next forceRendering() redraws the page. */
 	reset?(options: {
 		keepAnnotationLayer: boolean;
 		keepAnnotationEditorLayer: boolean;
 		keepXfaLayer: boolean;
 		keepTextLayer: boolean;
+		keepCanvasWrapper: boolean;
+		preserveDetailViewState: boolean;
 	}): void;
 	_getRenderingContext?: (context: CanvasRenderingContext2D, transform: number[] | null) => Record<string, unknown>;
 }
@@ -59,6 +64,10 @@ export async function refreshPageCanvas(
 ): Promise<void> {
 	const canvas = pageView.canvas;
 	if (!canvas) return; // Offscreen pages will render from their updated proxy.
+	// PDF.js installs a fresh canvas when a draw *starts*, then paints the old
+	// document into it. Copying our image into that canvas would be painted over.
+	const nativeDrawActive = () => (pageView.renderingState !== undefined && pageView.renderingState !== 3) || Boolean(pageView.renderTask);
+	if (nativeDrawActive()) throw new PdfPageRerenderedError();
 	const viewport = pageView.viewport;
 	const parent = canvas.parentNode;
 	const sourcePage = pageView.pdfPage;
@@ -114,7 +123,7 @@ export async function refreshPageCanvas(
 		const sy = height / size.height;
 		await updatedPage.render(pageView._getRenderingContext(scratchContext, [sx, 0, 0, sy, 0, 0])).promise;
 		if (!isCurrent()) throw new Error('Inscribe PDF: the page changed while its annotations were being drawn.');
-		if (pageView.canvas !== canvas || pageView.viewport !== viewport ||
+		if (nativeDrawActive() || pageView.canvas !== canvas || pageView.viewport !== viewport ||
 			canvas.width !== width || canvas.height !== height || (parent && canvas.parentNode !== parent)) {
 			throw new PdfPageRerenderedError();
 		}
