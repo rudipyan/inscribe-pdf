@@ -744,7 +744,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 			checkCallback: (checking) => {
 				const pdfView = getActivePdfView(this.app);
 				if (!pdfView) return false;
-				if (!checking) void this.openHighlightListModal(pdfView);
+				if (!checking) this.openHighlightListModal(pdfView);
 				return true;
 			},
 		});
@@ -2008,7 +2008,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 				onShowHighlights: () => {
 					pendingSelection = null;
 					const view = currentView();
-					if (view) void this.openHighlightListModal(view);
+					if (view) this.openHighlightListModal(view);
 				},
 				onFocus: () => {
 					pendingSelection = null;
@@ -4102,18 +4102,12 @@ export default class PdfHighlighterPlugin extends Plugin {
 		}
 	}
 
-	private async openHighlightListModal(pdfView: ActivePdfView) {
-		try {
-			await this.pdfSessions?.flushNow(pdfView.file.path);
-		} catch {
-			// A flush error is surfaced by onFlushError; avoid opening a stale list over a conflict.
-			return;
-		}
-		if (this.isUnloading) return;
+	private openHighlightListModal(pdfView: ActivePdfView) {
+		const sessions = this.pdfSessions;
+		if (!sessions) return;
 		const goToAnnotation = (pageNumber: number, id: string | null) => {
 			const ref = id ? /^(\d+)R(\d*)$/.exec(id) : null;
-			const entries = this.pdfSessions?.getPendingOverlays(pdfView.file.path);
-			const live = ref && entries?.find((entry) => entry.pageIndex === pageNumber - 1 &&
+			const live = ref && sessions.getPendingOverlays(pdfView.file.path).find((entry) => entry.pageIndex === pageNumber - 1 &&
 				entry.refKey === `${ref[1]}:${ref[2] || '0'}`);
 			if (live?.quadPoints[0] !== undefined && live.quadPoints[1] !== undefined) {
 				pdfView.goToAnnotation?.(pageNumber, id, { x: live.quadPoints[0], y: live.quadPoints[1] });
@@ -4123,11 +4117,10 @@ export default class PdfHighlighterPlugin extends Plugin {
 		new HighlightListModal(
 			this.app,
 			{ ...pdfView, goToAnnotation },
-			this.pdfMutationCoordinator,
+			(signal) => sessions.getScanSnapshot(pdfView.file, { signal }),
 			() => this.exportHighlightsToNote(pdfView),
 			(entries, snapshotFingerprint) => this.exportSelectedHighlightsToNote(pdfView, entries, snapshotFingerprint),
-			(_snapshot, fingerprint, signal) =>
-				this.pdfSessions?.getStoredQuotesForFingerprint(pdfView.file.path, fingerprint, { signal }) ?? Promise.resolve(null),
+			this.settings.colors,
 		).open();
 	}
 

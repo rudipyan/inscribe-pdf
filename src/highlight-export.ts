@@ -67,7 +67,7 @@ export function sanitizeLinkAlias(text: string): string {
 	return text.replace(/[[\]|()]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-function cssColorToHex(colorCss: string): string | null {
+export function cssColorToHex(colorCss: string): string | null {
 	const match = /^rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)$/.exec(colorCss.trim());
 	if (!match) return null;
 	const channels = match.slice(1).map(Number);

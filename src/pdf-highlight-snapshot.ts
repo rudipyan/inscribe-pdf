@@ -4,6 +4,7 @@ import { bytesEqual, type PdfMutationCoordinator } from './pdf-mutation';
 import type { HighlightEntry, PdfJsDocument } from './pdf-highlights';
 import { collectHighlights } from './pdf-highlights';
 import type { StoredQuotesByReference } from './annotate';
+import type { PdfScanSnapshot } from './pdf-working-session';
 import { getStoredQuotes } from './annotate';
 import { fingerprintPdfBytes } from './pdf-in-place';
 
@@ -24,6 +25,63 @@ const MAX_CACHED_ENTRIES = 2048;
 const CACHED_ENTRY_OVERHEAD_BYTES = 256;
 const completedScans = new Map<string, { entries: HighlightEntry[]; retainedBytes: number; entryCount: number }>();
 
+export interface PdfHighlightScanOptions {
+	path: string;
+	pdfView: ActivePdfView;
+	snapshot: Omit<PdfScanSnapshot, 'storedQuotes'> & {
+		storedQuotes: StoredQuotesByReference | ((signal: AbortSignal) => Promise<StoredQuotesByReference>);
+	};
+	signal?: AbortSignal;
+	onProgress?: (pageNumber: number, pageCount: number) => void;
+}
+
+/** Lists the highlights and notes of one immutable copy of a PDF. */
+export async function scanPdfHighlights(options: PdfHighlightScanOptions): Promise<HighlightEntry[]> {
+	const { snapshot } = options;
+	assertNotAborted(options.signal);
+	const cacheKey = `${options.path}\u0000${snapshot.fingerprint}`;
+	const cached = completedScans.get(cacheKey);
+	if (cached) {
+		completedScans.delete(cacheKey);
+		completedScans.set(cacheKey, cached);
+		return cached.entries.map((entry) => ({ ...entry }));
+	}
+	const documentSnapshot = createPdfJsDocumentSnapshot(options.pdfView, snapshot.bytes);
+	const scanController = new AbortController();
+	const cancelSnapshot = () => {
+		scanController.abort();
+		documentSnapshot.cancel();
+	};
+	options.signal?.addEventListener('abort', cancelSnapshot, { once: true });
+	try {
+		const documentPromise = (documentSnapshot.document as Promise<PdfJsDocument>).catch((error) => {
+			scanController.abort();
+			throw error;
+		});
+		const storedQuotesPromise = (typeof snapshot.storedQuotes === 'function'
+			? snapshot.storedQuotes(scanController.signal)
+			: Promise.resolve(snapshot.storedQuotes)).catch((error) => {
+			documentSnapshot.cancel();
+			throw error;
+		});
+		const [documentResult, storedQuotesResult] = await Promise.allSettled([documentPromise, storedQuotesPromise]);
+		if (documentResult.status === 'rejected') throw documentResult.reason;
+		if (storedQuotesResult.status === 'rejected') throw storedQuotesResult.reason;
+		assertNotAborted(options.signal);
+		const entries = await collectHighlights(documentResult.value, storedQuotesResult.value, {
+			signal: scanController.signal,
+			onProgress: options.onProgress,
+		});
+		assertNotAborted(options.signal);
+		cacheCompletedScan(cacheKey, entries);
+		return entries;
+	} finally {
+		options.signal?.removeEventListener('abort', cancelSnapshot);
+		if (options.signal?.aborted) scanController.abort();
+		await documentSnapshot.dispose();
+	}
+}
+
 /** Keeps a read-only highlight scan and its optional note write behind the
  * same per-PDF mutation queue. Both annotation references and text come from
  * the exact byte snapshot read at the start. */
@@ -32,79 +90,37 @@ export async function withPdfHighlightSnapshot<T>(
 	action: (entries: HighlightEntry[], snapshotFingerprint: string, assertUnchanged: () => Promise<void>) => Promise<T>,
 ): Promise<T> {
 	return options.coordinator.runExclusive(options.path, async () => {
-		assertNotAborted(options.signal);
-		options.assertCurrent();
+		const assertActive = () => {
+			assertNotAborted(options.signal);
+			options.assertCurrent();
+		};
+		assertActive();
 		const snapshot = new Uint8Array(await options.read());
-		assertNotAborted(options.signal);
-		options.assertCurrent();
-		const snapshotFingerprint = await fingerprintPdfBytes(snapshot);
-		assertNotAborted(options.signal);
-		options.assertCurrent();
-		const cacheKey = `${options.path}\u0000${snapshotFingerprint}`;
+		assertActive();
+		const fingerprint = await fingerprintPdfBytes(snapshot);
+		assertActive();
 		const assertUnchanged = async () => {
-			assertNotAborted(options.signal);
-			options.assertCurrent();
+			assertActive();
 			const current = new Uint8Array(await options.read());
-			assertNotAborted(options.signal);
-			options.assertCurrent();
+			assertActive();
 			if (!bytesEqual(snapshot, current)) {
 				throw new Error('The PDF changed while its highlights were being collected. Open the highlights list again.');
 			}
 		};
-		const cached = completedScans.get(cacheKey);
-		if (cached) {
-			completedScans.delete(cacheKey);
-			completedScans.set(cacheKey, cached);
-			await assertUnchanged();
-			assertNotAborted(options.signal);
-			options.assertCurrent();
-			return await action(cached.entries.map((entry) => ({ ...entry })), snapshotFingerprint, assertUnchanged);
-		}
-		const documentSnapshot = createPdfJsDocumentSnapshot(options.pdfView, snapshot);
-		const scanController = new AbortController();
-		const cancelSnapshot = () => {
-			scanController.abort();
-			documentSnapshot.cancel();
-		};
-		options.signal?.addEventListener('abort', cancelSnapshot, { once: true });
-		if (options.signal?.aborted) cancelSnapshot();
-		try {
-			assertNotAborted(options.signal);
-			options.assertCurrent();
-			const documentPromise = (documentSnapshot.document as Promise<PdfJsDocument>).catch((error) => {
-				scanController.abort();
-				throw error;
-			});
-			const storedQuotesPromise = (async () => {
-				const fast = await options.readStoredQuotes?.(snapshot, snapshotFingerprint, scanController.signal);
-				return fast ?? await getStoredQuotes(snapshot, { signal: scanController.signal });
-			})().catch((error) => {
-				documentSnapshot.cancel();
-				throw error;
-			});
-			const [documentResult, storedQuotesResult] = await Promise.allSettled([documentPromise, storedQuotesPromise]);
-			if (documentResult.status === 'rejected') throw documentResult.reason;
-			if (storedQuotesResult.status === 'rejected') throw storedQuotesResult.reason;
-			assertNotAborted(options.signal);
-			const pdfjsDoc = documentResult.value;
-			const storedQuotes = storedQuotesResult.value;
-			options.assertCurrent();
-			const entries = await collectHighlights(pdfjsDoc, storedQuotes, {
-				signal: scanController.signal,
-				onProgress: options.onProgress,
-			});
-			await assertUnchanged();
-			assertNotAborted(options.signal);
-			options.assertCurrent();
-			cacheCompletedScan(cacheKey, entries);
-			assertNotAborted(options.signal);
-			options.assertCurrent();
-			return await action(entries, snapshotFingerprint, assertUnchanged);
-		} finally {
-			options.signal?.removeEventListener('abort', cancelSnapshot);
-			if (options.signal?.aborted) scanController.abort();
-			await documentSnapshot.dispose();
-		}
+		const entries = await scanPdfHighlights({
+			path: options.path,
+			pdfView: options.pdfView,
+			snapshot: {
+				bytes: snapshot,
+				fingerprint,
+				storedQuotes: async (signal) => await options.readStoredQuotes?.(snapshot, fingerprint, signal) ??
+					await getStoredQuotes(snapshot, { signal }),
+			},
+			signal: options.signal,
+			onProgress: options.onProgress,
+		});
+		await assertUnchanged();
+		return await action(entries, fingerprint, assertUnchanged);
 	});
 }
 
