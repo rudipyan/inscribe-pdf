@@ -14,6 +14,9 @@ const CARET_CONTACT_SLOP_MIN_PX = 2;
 const CARET_CONTACT_SLOP_MAX_PX = 12;
 const CARET_VERTICAL_PROBES_PX = [4, 8, 12] as const;
 const ENTRY_PROBE_STEPS = 6;
+/** A late frame can span many words, so long segments get a sample every few pixels. */
+const ENTRY_PROBE_STEPS_MAX = 24;
+const ENTRY_PROBE_SPACING_PX = 4;
 const ENTRY_REFINEMENT_STEPS = 4;
 const INTERACTIVE_PAGE_TARGET = 'a, button, input, select, textarea, [role="link"], [role="button"], [contenteditable]:not([contenteditable="false"]), .annotationLayer section, .annotationEditorLayer, .study-pdf-note-marker, .study-pdf-link-return';
 
@@ -61,7 +64,8 @@ export function pencilGlyphPointInTextLayer(
 }
 
 /** A frame can arrive after the tip has passed the first word. Sample the
- * last blank-to-text segment once, refining the earliest confirmed hit. */
+ * last blank-to-text segment once, refining the earliest confirmed hit. Seen
+ * from the blank side, that is also the last text a tip crossed on its way out. */
 export function firstPencilTextContact(
 	document: Document,
 	textLayer: HTMLElement,
@@ -79,8 +83,9 @@ export function firstPencilTextContact(
 		const point = pointInBounds(bounds, contact.x, contact.y) ? readGlyphPoint(document, textLayer, contact) : null;
 		return point ? { contact, point } : null;
 	};
-	for (let step = 1; step < ENTRY_PROBE_STEPS; step++) {
-		const fraction = step / ENTRY_PROBE_STEPS;
+	const steps = Math.min(ENTRY_PROBE_STEPS_MAX, Math.max(ENTRY_PROBE_STEPS, Math.ceil(distance / ENTRY_PROBE_SPACING_PX)));
+	for (let step = 1; step < steps; step++) {
+		const fraction = step / steps;
 		const result = probe(fraction);
 		if (result) {
 			entry = result;

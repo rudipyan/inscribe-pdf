@@ -13,7 +13,7 @@ vi.mock('../src/obsidian-pdf-internals', async (importOriginal) => ({
 
 import { getAllPdfViews } from '../src/obsidian-pdf-internals';
 import StudyPdf from '../src/main';
-import { beginPencilTextSelection, clearPencilTextSelection, extendPencilTextSelection, selectPdfWordAtPoint } from '../src/pencil-gesture';
+import { beginPencilTextSelection, clearPencilTextSelection, extendPencilTextSelection, finishPencilTextSelection, selectPdfWordAtPoint } from '../src/pencil-gesture';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -210,6 +210,39 @@ describe('PDF word selection on right-click', () => {
 });
 
 describe('Pencil text-selection updates', () => {
+	it.each([['Select', false], ['Highlight', true]])('previews an iPad %s drag without writing the native selection until lift', (_mode, highlighting) => {
+		const f = fixture(1, 1, 5);
+		const page = {};
+		Object.assign(f.textLayer, {
+			matches: () => true,
+			closest: (selector: string) => selector === '.textLayer' ? f.textLayer : selector.startsWith('div.page') ? page : null,
+			classList: { contains: () => false },
+			style: { getPropertyValue: () => '', getPropertyPriority: () => '' },
+		});
+		const right = {};
+		vi.mocked(getAllPdfViews).mockReturnValue([{
+			file: { path: 'paper.pdf' }, containerEl: { ownerDocument: f.document, contains: () => true },
+			getToolbarRightElement: () => right, getPageElement: () => f.textLayer, findPageIndexForNode: () => 0, getPageIndexAtPoint: () => null,
+		} as never]);
+		f.plugin.annotationToolbars.set(right, { highlighting, colorId: f.plugin.settings.colors[0].id });
+		Object.assign(f.plugin, { selectionOverlay: {}, selectionOverlayDocument: f.document, isInsideActivePopup: () => false, cancelPendingSelectionUpdate: vi.fn() });
+		// Left over from an earlier drag.
+		Object.assign(f.selection, { anchorNode: f.text, anchorOffset: 6, focusNode: f.text, focusOffset: 8, isCollapsed: false, rangeCount: 1 });
+
+		expect(f.plugin.startPencilGesture(f.textLayer, 1, 5, { kind: 'touch', id: 7 })).toBe(true);
+		const { selection } = f.plugin.pencilGesture;
+		expect(f.selection.removeAllRanges).not.toHaveBeenCalled();
+		for (const x of [11, 10, 11]) f.plugin.applyPencilGesturePoint(f.plugin.pencilGesture, x, 5);
+
+		expect(selection.previewRange?.toString()).toBe('ord n');
+		expect(f.selection.setBaseAndExtent).not.toHaveBeenCalled();
+		expect(f.selection.extend).not.toHaveBeenCalled();
+		// In Select mode the new selection replaces the old one, whose handles must not linger.
+		expect(f.selection.removeAllRanges).toHaveBeenCalledTimes(highlighting ? 0 : 1);
+		expect(finishPencilTextSelection(selection)).toBe(f.selection);
+		expect(f.selection.setBaseAndExtent).toHaveBeenCalledExactlyOnceWith(f.text, 1, f.text, 6);
+	});
+
 	it('tracks a highlight across the anchor in either direction without reading or changing the native selection', () => {
 		const f = fixture(7, 4, 5, true);
 		const selectionRead = vi.spyOn(f.document.defaultView!, 'getSelection');
@@ -247,18 +280,52 @@ describe('Pencil text-selection updates', () => {
 		expect(range?.collapsed).toBe(true);
 	});
 
-	it('clears a detached preview in blank space and on cancellation while preserving a native selection', () => {
+	it('keeps a detached preview in blank space and clears it on cancellation while preserving a native selection', () => {
 		const f = fixture(1, 1, 5, true);
 		Object.assign(f.selection, { anchorNode: f.text, anchorOffset: 1, focusNode: f.text, focusOffset: 6, isCollapsed: false, rangeCount: 1 });
 		expect(extendPencilTextSelection(f.state, 11, 5)).toBe(true);
-		expect(extendPencilTextSelection(f.state, 98, 5)).toBe(true);
-		expect(f.state.hasRange).toBe(false);
-		expect(extendPencilTextSelection(f.state, 11, 5)).toBe(true);
+		expect(extendPencilTextSelection(f.state, 98, 5)).toBe(false);
+		expect(f.state.previewRange?.toString()).toBe('ord n');
 		clearPencilTextSelection(f.state);
 		expect(f.state.hasRange).toBe(false);
 		expect(f.state.previewRange?.collapsed).toBe(true);
 		expect(f.selection.removeAllRanges).not.toHaveBeenCalled();
 		expect(f.selection.rangeCount).toBe(1);
+	});
+
+	// Safari reports the text layer itself, not the line, one pixel past the last letter.
+	it.each([['an iPad preview', true], ['a native selection', false]])('ends %s at the last letter crossed when the Pencil lifts past the line', (_kind, detached) => {
+		const f = fixture(1, 1, 5, detached);
+		const layer = f.textLayer as unknown as Node;
+		f.setCaretResolver((x) => x <= 16 ? { node: f.text, offset: Math.round(x * 9 / 16) } : { node: layer, offset: 0 });
+		extendPencilTextSelection(f.state, 9, 5);
+		expect(f.state.appliedFocus?.offset).toBe(5);
+
+		expect(extendPencilTextSelection(f.state, 24, 5)).toBe(true);
+		expect(extendPencilTextSelection(f.state, 60, 5)).toBe(false);
+
+		expect(finishPencilTextSelection(f.state)).toBe(f.selection);
+		expect(f.selection.anchorOffset).toBe(1);
+		expect(f.selection.focusNode).toBe(f.text);
+		expect(f.selection.focusOffset).toBe(9);
+	});
+
+	it('keeps the words crossed so far while the Pencil is between two words', () => {
+		const f = fixture(1, 1, 5, true);
+		const layer = f.textLayer as unknown as Node;
+		const next = f.addTextNode('again', { left: 22, right: 32, top: 0, bottom: 10, width: 10, height: 10 });
+		f.setCaretResolver((x) => x <= 16 ? { node: f.text, offset: Math.round(x * 9 / 16) }
+			: x >= 22 && x <= 32 ? { node: next, offset: Math.round((x - 22) / 2) } : { node: layer, offset: 0 });
+		extendPencilTextSelection(f.state, 12, 5);
+		extendPencilTextSelection(f.state, 19, 5);
+		expect(f.state.hasRange).toBe(true);
+		expect(f.state.appliedFocus).toEqual({ node: f.text, offset: 9 });
+
+		extendPencilTextSelection(f.state, 30, 5);
+		expect(f.state.appliedFocus).toEqual({ node: next, offset: 4 });
+		// Going back, the word it just left is no longer part of it.
+		extendPencilTextSelection(f.state, 19, 5);
+		expect(f.state.appliedFocus).toEqual({ node: next, offset: 0 });
 	});
 
 	it.each([[5, 32, 0, 6], [40, 21, 9, 1]])('starts at the first word crossed from margin x=%i and stops at the lifted character', (startX, endX, anchorOffset, focusOffset) => {
@@ -367,15 +434,10 @@ describe('Pencil text-selection updates', () => {
 			expect(f.plugin.refreshSelectionOverlay).toHaveBeenCalledOnce();
 			expect(f.plugin.trySelectionContext).not.toHaveBeenCalled();
 			expect(f.plugin.performHighlight).not.toHaveBeenCalled();
-			if (mode === 'select') {
-				expect(preview).toBeUndefined();
-				expect(f.selection.setBaseAndExtent).toHaveBeenCalledExactlyOnceWith(body, 0, body, 4);
-			} else {
-				expect(preview?.toString()).toBe('word');
-				expect(f.selection.rangeCount).toBe(0);
-				expect(f.selection.setBaseAndExtent).not.toHaveBeenCalled();
-				expect(f.selection.extend).not.toHaveBeenCalled();
-			}
+			expect(preview?.toString()).toBe('word');
+			expect(f.selection.rangeCount).toBe(0);
+			expect(f.selection.setBaseAndExtent).not.toHaveBeenCalled();
+			expect(f.selection.extend).not.toHaveBeenCalled();
 		}
 		const lift = { ...touch, clientX: dragging ? 32 : 5 };
 		if (mode === 'cancel') {
@@ -404,7 +466,9 @@ describe('Pencil text-selection updates', () => {
 		}
 		if (mode === 'cancel') expect(f.selection.setBaseAndExtent).not.toHaveBeenCalled();
 		if (mode === 'select') {
-			expect(f.selection.focusOffset).toBe(6);
+			// The text stays selected after lift, for copying and choosing a color.
+			expect(f.selection.setBaseAndExtent).toHaveBeenCalledExactlyOnceWith(body, 0, body, 6);
+			expect(f.selection.isCollapsed).toBe(false);
 			expect(f.plugin.showSelectionActions).toHaveBeenCalledWith(context, expect.anything());
 		}
 	});
@@ -529,14 +593,14 @@ describe('Pencil text-selection updates', () => {
 		const remoteText = f.addTextNode('Header10 first line body text', {
 			left: 12, right: 45, top: 0, bottom: 10, width: 33, height: 10,
 		});
-		f.setCaretPoint(95, remoteText, 0);
+		f.setCaretResolver((x) => x <= 16 ? { node: f.text, offset: Math.round(x * 9 / 16) } : { node: remoteText, offset: 0 });
 		f.plugin.applyPencilGesturePoint(f.gesture, 95, 0);
 
-		expect(f.state.hasRange).toBe(false);
-		expect(f.selection.isCollapsed).toBe(true);
-		expect(f.plugin.refreshSelectionOverlay).not.toHaveBeenCalled();
-		expect(f.getRangeRectReads(remoteText)).toBe(1);
-		expect(f.getRangeRectReads(f.text)).toBe(1);
+		// Only the line the Pencil crossed on its way there.
+		expect(f.selection.anchorNode).toBe(f.text);
+		expect(f.selection.focusNode).toBe(f.text);
+		expect(f.selection.focusOffset).toBe(9);
+		expect(f.getCaretReads()).toBeLessThanOrEqual(36);
 	});
 
 	it('recovers nearby same-row Text when the direct native caret maps to remote glyphs', () => {
@@ -557,7 +621,7 @@ describe('Pencil text-selection updates', () => {
 		expect(f.getCaretReads()).toBeLessThanOrEqual(8);
 	});
 
-	it('clears a word preview when movement enters a same-page margin mapped to remote text', () => {
+	it('keeps a word preview when movement enters a same-page margin, never taking the remote text it maps to', () => {
 		const f = fixture();
 		const headerAndNextLine = f.addTextNode('Header10 first line body text second line', {
 			left: 12, right: 45, top: 0, bottom: 10, width: 33, height: 10,
@@ -568,10 +632,10 @@ describe('Pencil text-selection updates', () => {
 		f.setCaretPoint(95, headerAndNextLine, 21);
 		f.plugin.applyPencilGesturePoint(f.gesture, 95, 0);
 
-		expect(f.state.hasRange).toBe(false);
-		expect(f.selection.isCollapsed).toBe(true);
-		expect(f.plugin.refreshSelectionOverlay).toHaveBeenCalledTimes(2);
-		expect(f.selection.focusNode).toBeNull();
+		expect(f.state.hasRange).toBe(true);
+		expect(f.selection.isCollapsed).toBe(false);
+		expect(f.plugin.refreshSelectionOverlay).toHaveBeenCalledTimes(1);
+		expect(f.selection.focusNode).toBe(f.text);
 		expect(f.getRangeRectReads(headerAndNextLine)).toBe(1);
 	});
 

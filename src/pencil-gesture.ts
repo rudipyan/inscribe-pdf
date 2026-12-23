@@ -2,6 +2,7 @@ import {
 	caretPointInTextLayer,
 	firstPencilTextContact,
 	findRenderedTextLayer,
+	isWithinTextLayer,
 	pencilContactInTextLayer,
 	pencilFocusPointInTextLayer,
 	pencilGlyphPointInTextLayer,
@@ -19,9 +20,11 @@ export interface PencilTextSelection {
 	anchor: PencilCaretPoint | null;
 	/** Most recent blank contact until the anchor is found, then its position. */
 	anchorContact: PencilContact;
+	/** Latest contact on text, until the Pencil leaves the text. */
+	textContact: PencilContact | null;
 	appliedAnchor: PencilCaretPoint | null;
 	appliedFocus?: PencilCaretPoint;
-	/** iOS Highlight paints this range without activating WebKit's selection UI. */
+	/** On iPad this range is painted without activating WebKit's selection UI. */
 	previewRange?: Range;
 	moved: boolean;
 	hasRange: boolean;
@@ -80,12 +83,14 @@ export function beginPencilTextSelection(
 		startY: clientY,
 		anchor: null,
 		anchorContact: contact,
+		textContact: null,
 		appliedAnchor: null,
 		previewRange: detachedPreview ? document.createRange() : undefined,
 		moved: false,
 		hasRange: false,
 	};
 	selectionState.anchor = pencilGlyphPointInTextLayer(document, textLayer, contact, true, 7);
+	if (selectionState.anchor) selectionState.textContact = contact;
 	return selectionState;
 }
 
@@ -109,28 +114,29 @@ export function extendPencilTextSelection(
 	state.moved = true;
 	const doc = state.textLayer.ownerDocument;
 	// While crossing an inter-page gap, keep the last confirmed range.
-	if (!focusLayer) {
-		const { previewRange, appliedAnchor, appliedFocus } = state;
-		if (previewRange && hadRange && appliedAnchor && appliedFocus &&
-			(!appliedAnchor.node.isConnected || !appliedFocus.node.isConnected ||
-				!(rangeHasEndpoints(previewRange, appliedAnchor, appliedFocus) || rangeHasEndpoints(previewRange, appliedFocus, appliedAnchor)))) {
-			clearPencilTextSelection(state);
-			return true;
-		}
-		return false;
-	}
+	if (!focusLayer) return keepPencilRange(state);
 	if (focusLayer.ownerDocument !== doc || !focusLayer.isConnected) return false;
 	let anchor = state.anchor;
 	const contact = { x: clientX, y: clientY };
 	let focus: PencilCaretPoint | null;
 	if (anchor) {
 		focus = pencilFocusPointInTextLayer(doc, focusLayer, clientX, clientY, state.anchorContact.y);
+		if (focus) {
+			state.textContact = contact;
+		} else if (anchor.node.isConnected && isWithinTextLayer(anchor.node, state.textLayer)) {
+			// Past a line, in a margin or between words: end at the last text the
+			// Pencil crossed, the way a drag from the margin starts at the first.
+			if (!state.textContact) return keepPencilRange(state);
+			focus = firstPencilTextContact(doc, focusLayer, contact, state.textContact, state.appliedFocus ?? anchor).point;
+			state.textContact = null;
+		}
 	} else if (focusLayer === state.textLayer) {
 		focus = pencilGlyphPointInTextLayer(doc, focusLayer, contact);
 		if (focus) {
 			const entry = firstPencilTextContact(doc, focusLayer, state.anchorContact, contact, focus);
 			anchor = state.anchor = entry.point;
 			state.anchorContact = entry.contact;
+			state.textContact = contact;
 		} else {
 			state.anchorContact = contact;
 		}
@@ -191,6 +197,16 @@ export function extendPencilTextSelection(
 		state.hasRange = false;
 		return hadRange;
 	}
+}
+
+/** Leaves the range alone, unless PDF.js replaced the text under a preview. */
+function keepPencilRange(state: PencilTextSelection): boolean {
+	const { previewRange, hasRange, appliedAnchor, appliedFocus } = state;
+	if (!previewRange || !hasRange || !appliedAnchor || !appliedFocus ||
+		(appliedAnchor.node.isConnected && appliedFocus.node.isConnected &&
+			(rangeHasEndpoints(previewRange, appliedAnchor, appliedFocus) || rangeHasEndpoints(previewRange, appliedFocus, appliedAnchor)))) return false;
+	clearPencilTextSelection(state);
+	return true;
 }
 
 function rangeHasEndpoints(range: Range, start: PencilCaretPoint, end: PencilCaretPoint): boolean {

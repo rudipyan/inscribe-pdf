@@ -210,7 +210,9 @@ describe('Pencil character focus', () => {
 		offLayer.setLayerBounds({ left: 0, right: 10, top: 0, bottom: 20, width: 10, height: 20 });
 		offLayer.move(11);
 		expect(offLayer.caretReads()).toBe(2);
-		expect(offLayer.state.hasRange).toBe(false);
+		// The stroke still ends at the last letter it crossed.
+		expect(offLayer.state.hasRange).toBe(true);
+		expect(offLayer.selection.focusOffset).toBe(6);
 	});
 
 	it('invalidates reuse after text, range endpoints, ownership, connectivity, or selection changes', () => {

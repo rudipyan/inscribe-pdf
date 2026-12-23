@@ -2611,7 +2611,8 @@ export default class PdfHighlighterPlugin extends Plugin {
 				pageIndex,
 				clientX,
 				clientY,
-				input.kind === 'touch' && toolbar.highlighting && this.selectionOverlay !== null &&
+				// Rewriting WebKit's selection on every frame makes the drag lag, in both modes.
+				input.kind === 'touch' && this.selectionOverlay !== null &&
 					this.selectionOverlayDocument === textLayer.ownerDocument,
 			);
 			if (!selection) return false;
@@ -2756,12 +2757,18 @@ export default class PdfHighlighterPlugin extends Plugin {
 			const element = page == null ? null : gesture.pdfView.getRenderedPageElement(page);
 			layer = element?.querySelector<HTMLElement>('.textLayer') ?? null;
 		}
-		const changed = extendPencilTextSelection(gesture.selection, clientX, clientY, layer);
+		const { selection } = gesture;
+		const hadRange = selection.hasRange;
+		const changed = extendPencilTextSelection(selection, clientX, clientY, layer);
+		if (selection.previewRange && selection.hasRange && !hadRange && !gesture.highlighting) {
+			// The new selection replaces the last one, so its handles must not stay until lift.
+			gesture.textLayer.ownerDocument.defaultView?.getSelection()?.removeAllRanges();
+		}
 		// Read overlay geometry before mutating textLayer class/style so the
 		// getBoundingClientRect/getClientRects calls do not force a synchronous
 		// style recalculation across ~1,000 textLayer child spans.
 		if (paintOverlay && changed) this.refreshSelectionOverlay();
-		if (gesture.selection.hasRange && !gesture.selection.previewRange) this.applyPencilSelectionColor(gesture);
+		if (selection.hasRange && !selection.previewRange) this.applyPencilSelectionColor(gesture);
 	}
 
 	private async finishPencilGesture(
