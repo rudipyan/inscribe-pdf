@@ -492,6 +492,8 @@ export default class PdfHighlighterPlugin extends Plugin {
 	} | null = null;
 	private menuGeneration = 0;
 	private readonly annotationToolbars = new Map<HTMLElement, AnnotationToolbarState>();
+	/** Color picked last in any PDF. Kept for this session only. */
+	private lastColorId: string | null = null;
 	private readonly pdfReadingLayouts = new Map<HTMLElement, {
 		file: TFile;
 		controller: PdfReadingLayoutController;
@@ -1268,6 +1270,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 	async saveSettings(settings = this.settings): Promise<PdfHighlighterSettings> {
 		const normalized = normalizePdfHighlighterSettings(settings);
 		await this.saveData(normalized);
+		if (normalized.defaultColorId !== this.settings.defaultColorId) this.lastColorId = null;
 		this.settings = normalized;
 		this.ensureToolbarButtons();
 		return normalized;
@@ -2039,7 +2042,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 			state = {
 				toolbar,
 				regionSelection: null,
-				colorId: getDefaultColor(this.settings).id,
+				colorId: this.startingColorId(),
 				highlighting: false,
 				appearance: 'original',
 				appearanceContainer: null,
@@ -2150,6 +2153,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 		this.cancelPendingSelectionUpdate();
 		state.file = pdfView.file;
 		state.colorId = colorId;
+		this.lastColorId = colorId;
 		state.highlighting = true;
 		this.hideActiveMenu();
 		this.updateAnnotationToolbar(state);
@@ -2157,6 +2161,11 @@ export default class PdfHighlighterPlugin extends Plugin {
 			void this.performHighlight(selectedText, hexToRgbColor(color.hex));
 		}
 		return true;
+	}
+
+	/** A newly opened PDF continues with the color used last. */
+	private startingColorId(): string {
+		return (this.settings.colors.find((color) => color.id === this.lastColorId) ?? getDefaultColor(this.settings)).id;
 	}
 
 	private refreshAnnotationToolbars() {

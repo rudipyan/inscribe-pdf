@@ -115,3 +115,30 @@ describe('desktop selection picker timing', () => {
 	});
 
 });
+
+describe('the color a newly opened PDF starts with', () => {
+	async function colorSetup() {
+		const { plugin } = await setup();
+		Object.assign(plugin, { saveData: vi.fn(async () => {}), ensureToolbarButtons: vi.fn(), updateAnnotationToolbar: vi.fn() });
+		const right = {};
+		plugin.annotationToolbars.set(right, {});
+		const use = (colorId: string) => plugin.selectAnnotationColor({ containerEl: {}, file: {}, getToolbarRightElement: () => right }, colorId, null);
+		return { plugin, use, colors: plugin.settings.colors as { id: string }[] };
+	}
+	it('is the one used last, and the default after a restart', async () => {
+		const { plugin, use, colors } = await colorSetup();
+		expect(plugin.startingColorId()).toBe(plugin.settings.defaultColorId);
+		use(colors[2]!.id);
+		expect(plugin.startingColorId()).toBe(colors[2]!.id);
+		expect(plugin.saveData).not.toHaveBeenCalled();
+	});
+	it('is the default again once that is changed, or the last color is deleted', async () => {
+		const { plugin, use, colors } = await colorSetup();
+		use(colors[2]!.id);
+		await plugin.saveSettings({ ...plugin.settings, defaultColorId: colors[1]!.id });
+		expect(plugin.startingColorId()).toBe(colors[1]!.id);
+		use(colors[2]!.id);
+		await plugin.saveSettings({ ...plugin.settings, colors: colors.filter((color) => color !== colors[2]) });
+		expect(plugin.startingColorId()).toBe(colors[1]!.id);
+	});
+});
