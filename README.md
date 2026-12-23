@@ -30,9 +30,12 @@ side.
   Choose *Select* to read without annotating; selections remain available for copying.
   You can also select text first and click a toolbar color (or use the
   *Highlight selection* command).
-  The toolbar stays visible while reading; selecting text never opens a color popup.
-  On iPad, choose a toolbar color and drag Apple Pencil across selectable PDF text
-  to highlight whole words on release. Fingers remain available for scrolling, and
+  The toolbar stays visible while reading. In Select mode a finished selection opens
+  a small bar with the colors, *Add note* and *Copy*. A newly opened PDF starts with
+  the color you used last; after a restart, with the default color.
+  On iPad, choose a toolbar color and drag Apple Pencil across selectable PDF text.
+  The highlight runs from the first to the last letter the Pencil crosses, so a stroke
+  can start or end in the margin. Fingers remain available for scrolling, and
   Select mode keeps normal text selection. Pencil highlighting works on rendered text;
   it does not add freehand ink.
   New highlights replace existing highlights whose painted text overlaps the selection.
@@ -48,11 +51,9 @@ side.
   them. Size and colors are calibrated to match desktop marker tools. Choose from
   the editable palette; changes to palette colors apply to future highlights.
 - **Undo and redo**: use the toolbar buttons or the *Undo PDF annotation* and
-  *Redo PDF annotation* commands. History stays in RAM and stores whole-PDF
-  states, up to 30 steps per PDF and 64 MiB total across PDFs. It clears when
-  Inscribe PDF unloads or a PDF is renamed or deleted. If saved bytes no longer match,
-  undo stops and clears that history without changing the file. A PDF too large to
-  fit one step is saved normally but cannot be undone.
+  *Redo PDF annotation* commands. History is kept in memory, up to 50 steps per PDF.
+  It clears when Inscribe PDF unloads, the PDF is deleted, or another program changes
+  the file.
 - **macOS shortcuts**: with a PDF pane focused, press `H` to toggle Select and
   Highlight, `1`–`9` to choose a palette color in settings order, `Esc` to return
   to Select, `⌘Z` to undo, and `⌘⇧Z` to redo. Shortcuts stay inactive in editors,
@@ -60,15 +61,16 @@ side.
   press `Esc` again to return to Select.
 - **Change highlight color**: click an annotation and choose a color dot directly
   in its compact popup. The palette is immediately visible, with the current color
-  marked. No dropdown or quoted-text preview. Overlapping annotations have separate
-  labeled controls so a change applies to the intended annotation.
-- **Reader toolbar**: one icon-only row with Thumbnail first, a separator, grouped Select/Highlight/Area modes, the full custom color palette, and Undo/Redo. Page input/count, native zoom/display, and appearance form a reading group. The fixed right strip contains the compact countdown, Fullscreen, a separator, and Highlights & notes at the far right. Narrow panes keep all tools available through horizontal scrolling, with a thin scrollbar and a trailing fade confined to the scrolling region. Targets are 32px with a fine pointer and 44px whenever touch is available; fullscreen retains the existing translucent surface and safe-area allowances. The secondary native toolbar stays hidden, and its original controls are restored on unload.
+  marked. No dropdown or quoted-text preview. The popup opens below or above the
+  highlighted lines, not over them. The small gaps between lines count as part of the
+  highlight. Where annotations overlap, a click opens the one on top.
+- **Reader toolbar**: one icon-only row with the sidebar button first, a separator, grouped Select/Highlight/Area modes, Undo/Redo, the full custom color palette, page number, zoom and display options, and reading appearance. At the right are the study timer, Full screen, a separator, and Highlights & notes. When a pane is too narrow, the least used tools move behind a *More tools* (`…`) button that opens a second row: first zoom, then appearance, sidebar, an idle timer, the page number, Undo/Redo, and last Highlight and Select area. Select, the colors, a timer in use, Full screen and the list always stay visible; in very narrow panes the colors get a row of their own. Targets are 32px with a fine pointer and 44px whenever touch is available. The secondary native toolbar stays hidden, and its original controls are restored on unload.
 
 - **Study timer**: a compact toolbar countdown shared across PDF tabs and visible in full screen. Its small popup has two minute fields (Study 1–180, Break 1–60), Start/Pause, Reset, Skip break, an optional Repeat toggle, mute/volume, and a gong preview. Repeat is off by default: one study session runs into its break, then stops ready for the next study round. Enabling Repeat cycles continuously. Existing timer state without a Repeat preference also defaults to off. The notification sound is a quiet, locally synthesized gong-style strike. No preset buttons or explanatory paragraph appear in the popup. Running duration changes apply to the next phase; changing the current phase duration while paused resets that phase. A small `pomodoro.json` sidecar preserves preferences/progress/deadline. The clock updates its own subscribers once per second only while running, without PDF work or per-tick disk writes. Background catch-up does not replay old alarms; mobile background chimes remain subject to system restrictions.
 
-- **Return after an internal link**: after a citation or figure link jumps within the PDF, a small arrow appears in the reader's bottom-left corner. Click it to return to the prior reading position and zoom. Consecutive jumps can be retraced up to 20 steps per open pane; this temporary history clears when the pane is replaced or the plugin reloads. It does not scan the PDF or track normal scrolling/text selection.
+- **Return after an internal link**: after a citation or figure link jumps within the PDF, a small arrow appears in the reader's top-left corner. Click it to return to the prior reading position and zoom. Consecutive jumps can be retraced up to 20 steps per open pane; this temporary history clears when the pane is replaced or the plugin reloads. It does not scan the PDF or track normal scrolling/text selection.
 - **Reading appearance**: use the appearance icon to choose *Original*, *Dark*, or *Sepia*. Dark displays white page text on a black background. The choice applies to the current reader pane, including full screen, and resets when the reader is closed or the plugin restarts. It changes the displayed page only; saved PDFs and stored annotation colors are unchanged. Highlights painted into the page may look different under a display filter.
-- **Copy**: click a highlight and use the Copy icon beside the Note icon to copy its full saved highlighted text. Copy is unavailable for imported highlights without saved text.
+- **Copy**: click a highlight and use the Copy icon beside the Note icon to copy its full saved highlighted text. The link icon next to it copies the text with a link to its page; on touch screens, hold Copy instead. Copy is unavailable for imported highlights without saved text.
 - **Note markers**: highlights with saved notes show a small message icon in the right page margin. Click it to open the exact note directly. Markers use the viewer's already-rendered annotation data; selection and scrolling do not scan files or rebuild the markers. Drag the closed comment icon with a mouse, or hold it for 350 ms then drag with touch/pen; a short tap opens the note. Custom positions are stored as PDF-space points in the plugin's small `note-marker-positions.json` UI sidecar and reapplied through the native viewport on zoom/rotation. Moving an icon does not move the underlying highlight or rewrite the PDF. The store is bounded to 2,000 placements and 1 MiB and writes only after a drop. Clearing a note or removing a highlight removes its marker; Undo and Redo restore the corresponding state.
 - **Notes**: click a highlight and use the Note icon in the popup. The note is
   stored in the annotation's `/Contents` — the standard field — so it appears as the
@@ -92,11 +94,12 @@ side.
   beside its colors. This deletes that exact annotation, including its comment.
   The *Remove highlight at selection* command also opens these controls.
 - **Overview**: *Show all highlights and notes* — from the command palette or the
-  list button in the unified PDF toolbar — lists every highlight
-  in the document (color, recovered quoted text, note, page), with click-to-jump and
-  copy buttons — as Obsidian annotation deep links (`#page=N&annotation=ID`) or as
-  plain Markdown. Select individual entries to copy or export a subset. The list
-  shows scan progress and cancels unfinished work when closed.
+  list button in the toolbar — lists every highlight and note in the document with
+  its color and page. It opens at the page you are reading. Type to search quotes and
+  notes, or filter by color and by *With notes*; arrow keys and Enter, or a click, jump
+  to an annotation. *Copy annotations* (plain Markdown) and *Export annotations* use
+  only what is left after searching and filtering. The list shows scan progress and
+  cancels unfinished work when closed.
 - **Export to a note**: *Export highlights to note* writes every highlight into
   `<PDF name> (highlights).md` beside the PDF — grouped by page, colour-swatched,
   each quote a deep link back to its annotation, with your note beneath it. It's a
@@ -121,10 +124,9 @@ side.
 - **Settings**: edit color names and hex values, add or remove colors, and choose
   which color is the default. At least one color remains in the palette.
 - **Mobile UI**: touch selection and visual-viewport popup handling are implemented.
-  The local palette and recolor UI have not yet been runtime-checked on macOS or
-  iPadOS. The updated annotation toolbar and full-screen reading layout still need
-  confirmation in a running Obsidian pane. Apple Pencil drag highlighting has not
-  yet been verified on a physical iPad.
+  The toolbar, highlight popup, recoloring, notes, list and Pencil highlighting have been
+  checked in Obsidian on macOS and with Obsidian's mobile interface in the iPad and iPhone
+  simulators. They have not yet been verified on a physical iPad or iPhone.
 - **Encrypted PDFs**: permission-restricted files (owner password, no open password —
   the common "protected" textbook/scan) are decrypted transparently. Note the saved
   file comes out decrypted. Files that genuinely require a password to open are
@@ -138,9 +140,17 @@ side.
 
 - **Scan and save scheduling**: completed highlight scans reuse an exact-source
   cache limited to four documents, 2,048 entries, and approximately 1 MiB of
-  retained entry data. It retains no PDF bytes or PDF.js workers. Large files use
-  cooperative parsing/saving; output verification remains enabled. These changes
-  have not been timed on physical devices.
+  retained entry data. The list is read from the PDF already in memory, unsaved edits
+  included. One PDF.js worker is shared by page refreshes and scans and stops after the
+  last PDF closes; on iPad and iPhone, PDFs over 25 MB get a separate worker, so their
+  memory is freed at once. Large files use cooperative parsing/saving; output
+  verification remains enabled. These changes have not been timed on physical devices.
+- **Smooth scrolling and zooming on iPad and iPhone**: PDF.js gives every highlight over
+  several lines a clip shape that Safari's engine draws very slowly, so annotated pages
+  stuttered while scrolling, zooming and selecting. The plugin replaces it on screen with
+  one that draws fast; the PDF is not changed. An iPad keeps more page images than an
+  iPhone, so scrolling back rarely redraws a page, and a tab in the background keeps only
+  the pages around the reading position. PDFs embedded in notes are not covered.
 - **Earlier color feedback**: new highlights receive an immediate, temporary visual
   preview. Recolors render the updated PDF while the save finishes; parsing and
   rendering still take time. Previews are removed after save completion or failure.
@@ -160,10 +170,11 @@ side.
 
 ## Safety
 
-The PDF is fully re-serialized on every save (that's how pdf-lib works), so every
-write is verified before it touches your file: the output is re-parsed and checked
-(page count, annotation counts) and the write is aborted loudly if anything looks
-wrong. Non-highlight annotations — links, form fields, XFA — are covered by
+Saves append your changes to the end of the PDF and leave the original bytes as they
+are. The appended part is checked before it touches your file, and the write is aborted
+loudly if anything looks wrong. A PDF that cannot be extended this way, such as a
+decrypted one, is rewritten in full, then re-parsed and its page count checked.
+Non-highlight annotations — links, form fields, XFA — are covered by
 round-trip tests against real-world PDFs.
 
 The plugin modifies PDF files in place and does not create automatic PDF backups.
@@ -248,6 +259,18 @@ warnings in `eslint.config.mjs`, with the reasoning next to each call site in
 - `src/pdf-text-extraction.ts` — pure text recovery: maps a highlight's quads back
   onto a page's text items to reconstruct the quoted text when a highlight has no
   quote stored (highlights made in other readers, or by older plugin versions).
+- `src/pdf-working-session.ts` — the open PDF in memory: edits, undo, and background
+  saves that check the file on disk before touching it.
+- `src/pdf-update.ts` — builds and checks the part a save adds to the end of a PDF.
+- `src/saved-pdf.ts` — recognizes a saved file by the bytes it was opened with plus
+  the parts added since, without keeping a second copy in memory.
+- `src/annotation-clip.ts` — replaces the clip shape PDF.js gives a highlight over
+  several lines with one that Safari's engine can scroll and zoom smoothly.
+- `src/pdf-canvas-budget.ts` — how much page imagery an iPad or iPhone keeps.
+- `src/frame-pace.ts` — the frame rate of each scroll and pinch, for the
+  diagnostics log.
+- `src/shared-pdf-worker.ts` — the one PDF.js worker behind page refreshes and scans.
+- `src/work-yield.ts` — pauses long loops only when they have actually run long.
 - `src/pdf-highlights.ts` — collects highlights from a PDF.js document, recovering
   page text only where stored quotation metadata is missing or legacy-truncated.
 - `src/pdf-highlight-snapshot.ts` — serializes collection with PDF mutations, pairs
@@ -261,23 +284,25 @@ warnings in `eslint.config.mjs`, with the reasoning next to each call site in
   Obsidian/PDF.js internals (viewer access, native popup suppression).
 - `src/pencil-gesture.ts` — Pencil-only text-layer hit testing and DOM selection
   helpers for drag-to-highlight.
-- `src/ui/` — icon popup, note editor, reload curtain, highlights list modal.
+- `src/ui/` — icon popup, note editor, reload curtain, highlights list modal. Pure
+  rules live beside them: `toolbar-fit.ts` (which tools fit a pane),
+  `highlight-menu-anchor.ts` (where the popup opens), `highlight-search.ts`.
 - `src/settings.ts`, `src/main.ts` — settings tab and plugin wiring.
 
 ## Known limitations
 
 - Password-protected PDFs (real open password) can't be modified.
 - Scanned PDFs without a text layer can't be text-highlighted.
-- The local palette and recolor UI still need runtime verification in Obsidian on
-  macOS and iPadOS.
+- iPad and iPhone behavior has been checked in simulators only, not on a physical device.
 - Annotation deep links (and the flashcard cards keyed on them) depend on the
   annotation's object number. This plugin's own writes preserve them — measured
   across adding, removing, and note-editing highlights on a real document — but
   another tool re-saving the file may renumber, and then only the page part of
   the link keeps working.
 - On iOS, pinch-zooming a PDF flickers each page and occasionally lands on a
-  different page. This is Obsidian's PDF viewer, not this plugin — it happens
-  with the plugin disabled too.
+  different page. This happens with the plugin disabled too. Highlights over several
+  lines made it much worse; the plugin now removes that part (see *Smooth scrolling and
+  zooming*), but the flicker while Obsidian redraws a page at the new size remains.
 - On iOS, the text you are selecting looks fainter than elsewhere in Obsidian:
   the system draws its own selection tint over the PDF text layer and ignores
   any colour a plugin or theme sets. The saved highlight is unaffected.
