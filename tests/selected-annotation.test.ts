@@ -59,6 +59,14 @@ function fixture() {
 		actions: () => actions, textSelection: (text: string) => { textSelection = text; } };
 }
 
+it('starts the PDF worker as the menu opens, so the change picked next shows sooner', () => {
+	const f = fixture();
+	const warmPdfWorker = vi.fn();
+	Object.assign(f.view, { warmPdfWorker });
+	f.select();
+	expect(warmPdfWorker).toHaveBeenCalledOnce();
+});
+
 describe('selected annotation keyboard copy', () => {
 	it('copies a selected quotation without closing the chooser or clearing its faint outline', async () => {
 		const f = fixture(); f.select(); const event = f.key(); await Promise.resolve();

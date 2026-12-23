@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { App } from 'obsidian';
-import { getAllPdfViews } from '../src/obsidian-pdf-internals';
+import { getAllPdfViews, releaseUnusedPdfWorkers } from '../src/obsidian-pdf-internals';
+import { limitSharedPdfWorker } from '../src/shared-pdf-worker';
 
 function makeDeferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(r => { resolve = r; }); return { promise, resolve }; }
 
@@ -607,4 +608,61 @@ it('redraws natively instead of painting into a canvas pdf.js is still drawing',
 	expect(await f.view.refreshAnnotationsInPlace(bytes, [0], token!)).toBe('refreshed');
 	expect(reset).toHaveBeenCalledOnce();
 	expect(f.context.drawImage).not.toHaveBeenCalled();
+});
+
+describe('one PDF.js worker for every reopened copy', () => {
+	function withWorkers() {
+		const f = makeViewer();
+		const workers: { destroy: ReturnType<typeof vi.fn> }[] = [];
+		class PDFWorker {
+			destroy = vi.fn();
+			constructor() { workers.push(this); }
+		}
+		Object.assign(f.library, { PDFWorker });
+		const save = async (revision: number, size = 1) => {
+			const bytes = new Uint8Array(size).fill(revision);
+			const token = await f.view.prepareInPlacePdfWrite(bytes);
+			f.save(bytes);
+			expect(await f.view.refreshAnnotationsInPlace(bytes, [0], token!)).toBe('refreshed');
+		};
+		const usedWorkers = () => f.library.getDocument.mock.calls.map(([options]) => (options as { worker?: unknown }).worker);
+		return { ...f, workers, save, usedWorkers };
+	}
+
+	it('refreshes saved pages on a worker that was started ahead', async () => {
+		const f = withWorkers();
+		f.view.warmPdfWorker!();
+		expect(f.workers).toHaveLength(1);
+		await f.save(2);
+		await f.save(3);
+		expect(f.usedWorkers()).toEqual([f.workers[0], f.workers[0]]);
+		await f.rawView.onClose();
+		releaseUnusedPdfWorkers({ workspace: { getLeavesOfType: () => [] } } as unknown as App);
+		expect(f.workers[0]!.destroy).toHaveBeenCalledOnce();
+	});
+
+	it('keeps the worker while a PDF is open', async () => {
+		const f = withWorkers();
+		await f.save(2);
+		releaseUnusedPdfWorkers(f.app);
+		await f.save(3);
+		expect(f.workers).toHaveLength(1);
+		await f.rawView.onClose();
+		releaseUnusedPdfWorkers({ workspace: { getLeavesOfType: () => [] } } as unknown as App);
+	});
+
+	it('gives a PDF over the size limit its own worker, so its memory is freed at once', async () => {
+		const f = withWorkers();
+		limitSharedPdfWorker(4);
+		try {
+			await f.save(2, 5);
+			expect(f.usedWorkers()).toEqual([undefined]);
+			await f.save(3, 4);
+			expect(f.usedWorkers()[1]).toBe(f.workers[0]);
+		} finally {
+			limitSharedPdfWorker(Infinity);
+			await f.rawView.onClose();
+			releaseUnusedPdfWorkers({ workspace: { getLeavesOfType: () => [] } } as unknown as App);
+		}
+	});
 });

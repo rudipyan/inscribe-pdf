@@ -4,9 +4,11 @@ import {
 	getActivePdfView,
 	getAllPdfViews,
 	patchNativeAnnotationPopup,
+	releaseUnusedPdfWorkers,
 	type ActivePdfView,
 	type PdfNoteLayerWatcher,
 } from './obsidian-pdf-internals';
+import { limitSharedPdfWorker, releaseSharedPdfWorkers } from './shared-pdf-worker';
 import { fingerprintPdfBytes, type InPlacePdfWriteToken } from './pdf-in-place';
 import { savedPdfLength } from './saved-pdf';
 import type { PdfUpdatePreview } from './pdf-update-preview';
@@ -626,6 +628,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 			return;
 		}
 		configurePdfWorkScheduling(Platform.isIosApp);
+		limitSharedPdfWorker(Platform.isIosApp ? 25 * 1024 * 1024 : Infinity);
 		await this.loadSettings();
 		this.pdfSessions = this.createSessionManager();
 		this.noteMarkerPositions = new NoteMarkerPositions(this.app.vault.adapter,
@@ -1194,6 +1197,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 		this.pendingHighlightOverlays.clear();
 		this.isUnloading = true;
 		configurePdfWorkScheduling(false);
+		releaseSharedPdfWorkers();
 		this.cancelSelectionOverlayRefresh();
 		this.pomodoro?.dispose();
 		this.pomodoroChime.dispose();
@@ -3266,6 +3270,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 	) {
 		if (this.isUnloading) return;
 		this.hideActiveMenu();
+		capture.pdfView.warmPdfWorker?.();
 		const palette = {
 			colors: this.settings.colors.map((color) => ({ ...color })),
 			defaultColorId: this.settings.defaultColorId,
@@ -4409,10 +4414,12 @@ export default class PdfHighlighterPlugin extends Plugin {
 				return;
 			}
 			try {
-				if (!getAllPdfViews(this.app).some((view) => view.file === file)) {
+				const view = getAllPdfViews(this.app).find((candidate) => candidate.file === file);
+				if (!view) {
 					stop();
 					return;
 				}
+				view.warmPdfWorker?.();
 			} catch { stop(); return; }
 			warming = true;
 			const request = generation;
@@ -4592,6 +4599,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 
 	private flushClosedPdfSessions(): void {
 		if (this.isUnloading || !this.pdfSessions) return;
+		releaseUnusedPdfWorkers(this.app);
 		this.pdfSessions.trimCleanSessions();
 		if (!this.pdfSessions.hasDirtySessions()) return;
 		try {

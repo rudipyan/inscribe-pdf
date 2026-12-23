@@ -10,6 +10,7 @@ import type { PDFContext } from '@cantoo/pdf-lib';
 import { boxesOverlap, type PdfBox } from './geometry';
 import { normalizeQuote } from './pdf-text-extraction';
 import { readUpdateEnd, writeUntracked } from './pdf-update';
+import { createWorkYield } from './work-yield';
 
 export type DocumentSnapshot = ReturnType<PDFDocument['takeSnapshot']>;
 export type IncrementalSaveMode = 'classic-xref' | 'xref-stream' | 'full-rewrite';
@@ -1704,6 +1705,7 @@ export async function getStoredQuotesFromDoc(
 	const result = new Map<number, (string | null)[]>() as StoredQuotesByReference;
 	result.byAnnotationId = new Map();
 	result.annotatedPageIndexes = new Set<number>();
+	const yieldIfBusy = createWorkYield();
 
 	for (let pageIndex = 0; pageIndex < pdfDoc.getPageCount(); pageIndex++) {
 		assertStoredQuoteScanActive(options.signal);
@@ -1758,11 +1760,9 @@ export async function getStoredQuotesFromDoc(
 			if (pageQuotes.length > 0) result.set(pageIndex, pageQuotes);
 			if (quotes.size > 0) result.byAnnotationId.set(pageIndex, quotes);
 		}
-		if (pdfDoc.getPageCount() >= 64 && pageIndex % 4 === 3) {
-			await new Promise<void>((resolve) => setTimeout(resolve, 0));
-			assertStoredQuoteScanActive(options.signal);
-		}
+		await yieldIfBusy();
 	}
+	assertStoredQuoteScanActive(options.signal);
 	return result;
 }
 

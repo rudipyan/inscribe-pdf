@@ -15,6 +15,7 @@ import type { PdfBox, PdfViewportLike } from './geometry';
 import { retainPdfDocument, type PdfPageConsumers } from './pdf-document-lifetime';
 import { watchPdfDocumentRetirement } from './pdf-document-retirement';
 import { diag } from './diagnostics-sink';
+import { openWithSharedPdfWorker, releaseSharedPdfWorkers, warmSharedPdfWorker, type PdfWorkerLibrary } from './shared-pdf-worker';
 import type { HighlightTarget } from './annotate';
 import {
 	fingerprintPdfBytes,
@@ -156,6 +157,8 @@ export interface ActivePdfView {
 	 * PDF annotations in place. Unsupported versions use the normal reload path. */
 	/** Arm the file-change guard immediately before a plugin-owned write. */
 	previewPdfUpdate(bytes: Uint8Array, pageIndexes: number[], onReady?: () => void): PdfUpdatePreview;
+	/** Starts the shared PDF.js worker, so the first page refresh does not wait for it. */
+	warmPdfWorker?(): void;
 	prepareInPlacePdfWrite(output: Uint8Array | SavedPdf, outputFingerprint?: string, expectedMtime?: number): Promise<InPlacePdfWriteToken | null>;
 	/** Refresh changed page images and annotation layers while retaining the
 	 * existing page DOM and reading position. */
@@ -273,8 +276,8 @@ interface PdfJsLoadingTaskLike {
 const PDF_RESOURCE_OPTIONS = ['cMapUrl', 'cMapPacked', 'standardFontDataUrl', 'wasmUrl', 'iccUrl', 'useWasm', 'isEvalSupported'] as const;
 type PdfResourceOption = typeof PDF_RESOURCE_OPTIONS[number];
 
-interface PdfJsLibraryLike {
-	getDocument(options: { data: Uint8Array } & Partial<Record<PdfResourceOption, string | boolean>>): PdfJsLoadingTaskLike;
+interface PdfJsLibraryLike extends PdfWorkerLibrary {
+	getDocument(options: { data: Uint8Array; worker?: unknown } & Partial<Record<PdfResourceOption, string | boolean>>): PdfJsLoadingTaskLike;
 }
 
 type LoadPdfFile = (this: RawPdfView, file: TFile) => unknown;
@@ -344,14 +347,22 @@ function loadPdfBytes(view: RawPdfView, library: PdfJsLibraryLike, bytes: Uint8A
 		if (typeof value === 'string' || typeof value === 'boolean') resources[key] = value;
 	}
 	// Preserve the host's resource paths for image decoders, fonts and color profiles.
-	return library.getDocument({ ...resources, data: bytes.slice() });
+	return openWithSharedPdfWorker(library, bytes.byteLength, (worker) =>
+		library.getDocument({ ...resources, data: bytes.slice(), ...(worker ? { worker } : {}) }));
+}
+
+/** Stops the shared PDF.js workers that no open PDF can use any more. */
+export function releaseUnusedPdfWorkers(app: App): void {
+	const libraries = app.workspace.getLeavesOfType('pdf').map(({ view }) => view as unknown as RawPdfView)
+		.filter((view) => view.viewer?.child).map(getPdfJsLibrary);
+	releaseSharedPdfWorkers(new Set(libraries));
 }
 
 export interface PdfJsDocumentSnapshot {
 	document: Promise<unknown>;
 	/** Interrupts pending PDF.js page reads when their owning UI closes. */
 	cancel(): void;
-	/** Releases the temporary PDF.js worker after the scan completes. */
+	/** Closes the temporary document after the scan completes. */
 	dispose(): Promise<void>;
 }
 
@@ -1336,6 +1347,11 @@ function buildPdfView(leaf: WorkspaceLeaf, app: App): ActivePdfView | null {
 			} catch {
 				return false;
 			}
+		},
+
+		warmPdfWorker(): void {
+			const library = getPdfJsLibrary(view);
+			if (library) warmSharedPdfWorker(library);
 		},
 
 		previewPdfUpdate(bytes: Uint8Array, pageIndexes: number[], onReady?: () => void): PdfUpdatePreview {

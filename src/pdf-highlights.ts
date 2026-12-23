@@ -4,6 +4,7 @@
 // No Obsidian imports -- the pdf.js document is passed in.
 import { quadPointsToRects, extractQuote, normalizeQuote, type PdfJsTextItem } from './pdf-text-extraction';
 import type { StoredQuotesByReference } from './annotate';
+import { createWorkYield } from './work-yield';
 
 export interface HighlightEntry {
 	pageNumber: number;
@@ -57,10 +58,6 @@ function isLegacyTruncatedQuote(quote: string): boolean {
 	return quote.length === 300 && quote.endsWith('…');
 }
 
-function shouldYield(pdfjsDoc: PdfJsDocument, pageNumber: number): boolean {
-	return pdfjsDoc.numPages >= 64 && pageNumber % 4 === 0;
-}
-
 export async function collectHighlights(
 	pdfjsDoc: PdfJsDocument,
 	storedQuotes: StoredQuotesByReference,
@@ -68,6 +65,7 @@ export async function collectHighlights(
 ): Promise<HighlightEntry[]> {
 	const entries: HighlightEntry[] = [];
 	const annotatedPages = storedQuotes.annotatedPageIndexes;
+	const yieldIfBusy = createWorkYield();
 	for (let pageNumber = 1; pageNumber <= pdfjsDoc.numPages; pageNumber++) {
 		assertScanActive(options.signal);
 		if (annotatedPages && !annotatedPages.has(pageNumber - 1)) continue;
@@ -112,11 +110,9 @@ export async function collectHighlights(
 			});
 		}
 		options.onProgress?.(pageNumber, pdfjsDoc.numPages);
-		if (shouldYield(pdfjsDoc, pageNumber)) {
-			await new Promise<void>((resolve) => setTimeout(resolve, 0));
-			assertScanActive(options.signal);
-		}
+		await yieldIfBusy();
 	}
+	assertScanActive(options.signal);
 	if (annotatedPages && pdfjsDoc.numPages > 0) {
 		options.onProgress?.(pdfjsDoc.numPages, pdfjsDoc.numPages);
 	}
