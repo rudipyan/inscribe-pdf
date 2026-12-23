@@ -107,6 +107,7 @@ class FakeElement extends EventTarget {
 		if (mode === 'end') this.setSelectionRange(start + text.length, start + text.length);
 	}
 	focus(): void { this.ownerDocument.activeElement = this; }
+	contains(node: unknown): boolean { return node === this || this.children.some((child) => child instanceof FakeElement && child.contains(node)); }
 	click(): void { if (!this.disabled) this.dispatchEvent(new Event('click', { bubbles: true, cancelable: true })); }
 }
 
@@ -172,14 +173,15 @@ function keyEvent(key: string, options: Record<string, unknown> = {}): Event {
 function openEditor(initial: string, onSave: (note: string) => Promise<boolean | void> = async () => undefined, doc = new FakeDocument()) {
 	const app = { keymap: { pushScope: vi.fn(), popScope: vi.fn() } };
 	const onCancel = vi.fn();
+	const onFocus = vi.fn();
 	const popup = showNoteEditorPopup(app as never, doc as unknown as Document, { x: 10, y: 10 }, {
-		initial, onSave, onCancel,
+		initial, onSave, onCancel, onFocus,
 	});
 	const card = popup.el as unknown as FakeElement;
 	const nodes = descendants(card);
 	const input = nodes.find((node) => node.tagName === 'textarea')!;
 	const button = (label: string) => nodes.find((node) => node.tagName === 'button' && node.getAttribute('aria-label') === label)!;
-	return { app, card, doc, input, nodes, onCancel, popup, button };
+	return { app, card, doc, input, nodes, onCancel, onFocus, popup, button };
 }
 
 afterEach(() => vi.clearAllMocks());
@@ -317,13 +319,34 @@ describe('note editor formatting controls', () => {
 	});
 });
 
-it('keeps a half-written note open when the window loses the focus, and only that', () => {
-	const f = openEditor('first thought');
-	expect(f.popup.preserveOnBlur).toBe(false);
+it('counts as unsaved, and stays open when the window loses the focus, only while text is unsaved', async () => {
+	const save = vi.fn(async (): Promise<boolean> => false);
+	const f = openEditor('first thought', save);
+	const unsaved = () => [f.popup.hasUnsavedText, f.popup.preserveOnBlur];
+	expect(unsaved()).toEqual([false, false]);
 	f.input.value = 'first thought, continued';
-	expect(f.popup.preserveOnBlur).toBe(true);
-	f.input.value = 'first thought';
-	expect(f.popup.preserveOnBlur).toBe(false);
+	expect(unsaved()).toEqual([true, true]);
+	f.button('Save note').click();
+	await vi.waitFor(() => expect(f.button('Save note').disabled).toBe(false));
+	expect(unsaved()).toEqual([true, true]);
+	save.mockResolvedValue(true);
+	f.button('Save note').click();
+	await vi.waitFor(() => expect(unsaved()).toEqual([false, false]));
+	f.popup.hide();
+});
+
+it('takes over the keyboard only while the focus is in the note', () => {
+	const f = openEditor('');
+	const { pushScope, popScope } = f.app.keymap;
+	const focus = (type: string, relatedTarget: FakeElement | null) =>
+		f.card.dispatchEvent(Object.assign(new Event(type), { relatedTarget }));
+	focus('focusin', null);
+	expect(pushScope).toHaveBeenCalledOnce();
+	expect(f.onFocus).toHaveBeenCalledOnce();
+	focus('focusout', f.button('Save note'));
+	expect(popScope).not.toHaveBeenCalled();
+	focus('focusout', null);
+	expect(popScope).toHaveBeenCalledExactlyOnceWith(pushScope.mock.calls[0]![0]);
 	f.popup.hide();
 });
 

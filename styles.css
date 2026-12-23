@@ -32,9 +32,9 @@
 .study-pdf-selection-overlay {
 	position: fixed;
 	inset: 0;
-	/* Above the PDF canvas, below our own popup (--layer-menu) so the color
-	   dots are never tinted by it. */
-	z-index: calc(var(--layer-menu) - 1);
+	/* Above the PDF canvas, below our own popups and the note editor so they are
+	   never tinted by it. */
+	z-index: calc(var(--layer-popover) - 2);
 	pointer-events: none;
 	contain: layout style paint;
 }
@@ -335,7 +335,8 @@
 .study-pdf-curtain {
 	position: fixed;
 	inset: 0;
-	z-index: var(--layer-popover);
+	/* Below the selection overlay and the note editor, which are not page content. */
+	z-index: calc(var(--layer-popover) - 3);
 	pointer-events: none;
 }
 
@@ -1176,6 +1177,9 @@ body.theme-dark :is(
 /* Note editor: compact themed card, with a dedicated drag surface so editing
    and selecting note text never moves the card. */
 .study-pdf-popup.study-pdf-note-editor {
+	/* It can stay open while the user works beside it: above the PDF, below side
+	   panels, dialogs and menus. */
+	z-index: calc(var(--layer-popover) - 1);
 	gap: var(--size-2-2);
 	padding: var(--size-2-2);
 	border-radius: var(--radius-l);

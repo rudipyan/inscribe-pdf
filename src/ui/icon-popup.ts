@@ -22,6 +22,8 @@ export interface IconPopup {
 	reposition(): void;
 	/** Candidate chooser remains open while the visual viewport moves. */
 	preserveOnScroll?: boolean;
+	/** A note whose text differs from what was last saved. Only saving or cancelling closes it. */
+	readonly hasUnsavedText?: boolean;
 	/** Stays open when the window loses the focus: unsaved text, or Dictation is starting. */
 	readonly preserveOnBlur?: boolean;
 	hide(): void;
@@ -205,6 +207,8 @@ export function showNoteEditorPopup(
 		onSave: (note: string) => void | boolean | Promise<void | boolean>;
 		onSaved?: () => void;
 		onCancel: () => void;
+		/** The user went into the note, for the first time or again. */
+		onFocus?: () => void;
 	},
 ): IconPopup {
 	const el = doc.body.createDiv({ cls: 'study-pdf-popup study-pdf-note-editor' });
@@ -217,6 +221,7 @@ export function showNoteEditorPopup(
 	let composing = false;
 	let pending = false;
 	let savedCloseTimer = 0;
+	let savedText = options.initial;
 
 	const handle = el.createEl('button', { cls: 'study-pdf-note-handle' });
 	handle.type = 'button';
@@ -301,10 +306,12 @@ export function showNoteEditorPopup(
 		pending = true;
 		updateStatus('pending');
 		try {
-			const result = await options.onSave(input.value);
+			const text = input.value;
+			const result = await options.onSave(text);
 			if (closed) return;
 			if (result === false) updateStatus('failed');
 			else {
+				savedText = text;
 				updateStatus('saved');
 				const win = doc.defaultView;
 				if (win) savedCloseTimer = win.setTimeout(() => { if (!closed) options.onSaved?.(); }, 350);
@@ -372,10 +379,19 @@ export function showNoteEditorPopup(
 	// movement intact. (Returning false would suppress the caret too.) Only
 	// unmodified arrows are bound by the view, so Shift/Alt/Cmd combinations
 	// still reach the textarea untouched.
+	//
+	// While it is active, this scope blocks every Obsidian shortcut. A note can
+	// stay open while the user works beside it, so the scope follows the focus.
 	const scope = new Scope();
 	scope.register([], 'ArrowLeft', () => true);
 	scope.register([], 'ArrowRight', () => true);
-	app.keymap.pushScope(scope);
+	el.addEventListener('focusin', () => {
+		app.keymap.pushScope(scope);
+		options.onFocus?.();
+	});
+	el.addEventListener('focusout', (evt) => {
+		if (!el.contains(evt.relatedTarget as Node | null)) app.keymap.popScope(scope);
+	});
 
 	positionPopup(doc, el, popupPosition);
 	const positioning = trackPopupPosition(doc, el, popupPosition);
@@ -389,8 +405,9 @@ export function showNoteEditorPopup(
 		el,
 		reposition: () => positioning.schedule(),
 		preserveOnScroll: true,
+		get hasUnsavedText() { return input.value !== savedText; },
 		get preserveOnBlur() {
-			return input.value !== options.initial || Boolean(dictation?.active) || (Platform.isIosApp && doc.activeElement === input);
+			return this.hasUnsavedText || Boolean(dictation?.active) || (Platform.isIosApp && doc.activeElement === input);
 		},
 		hide() {
 			if (closed) return;

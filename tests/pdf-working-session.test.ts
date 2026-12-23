@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PDFDocument, PDFName, PDFArray } from '@cantoo/pdf-lib';
 import {
+	buildHighlightIndex,
 	detectIncrementalMode,
 	loadPdfDocForSession,
 	verifyIncrementalTail,
@@ -806,6 +807,26 @@ describe('PdfSessionManager incremental saves, batching, conflicts, and undo/red
 			await h.manager.flushNow(h.file.path);
 		}
 		expect(h.writeBinary.mock.calls.every(([, , context]) => context.alreadyVisuallyRefreshed)).toBe(true);
+		h.manager.disposeAll();
+	});
+
+	it('refuses to save a note whose highlight was removed meanwhile, and saves it after undo', async () => {
+		const saved = createHarness(await makeFixturePdfBytes());
+		await saved.manager.mutate(saved.file, { kind: 'add-highlights', optionsList: [makeHighlight(0, 220)] });
+		await saved.manager.flushNow(saved.file.path);
+		saved.manager.disposeAll();
+		const h = createHarness(saved.diskBytes(), { debounceMs: 5000, maxWaitMs: 10000 });
+		const fromFile = (await buildHighlightIndex(h.diskBytes())).get(0)![0]!.target!;
+		const recolor = await h.manager.mutate(h.file, { kind: 'recolor', target: fromFile, color: BLUE });
+		const fromSession = recolor.highlightIndex.get(0)![0]!.target!;
+		const removal = await h.manager.mutate(h.file, { kind: 'remove', target: fromSession });
+		// A result without a change would count as saved, and the text would be lost.
+		for (const target of [fromFile, fromSession, { ...fromSession, sourceFingerprint: removal.sessionFingerprint! }]) {
+			await expect(h.manager.mutate(h.file, { kind: 'set-note', target, note: 'half-written' })).rejects.toThrow();
+		}
+		await h.manager.undoOrRedo(h.file, 'undo');
+		const noted = await h.manager.mutate(h.file, { kind: 'set-note', target: fromFile, note: 'half-written' });
+		expect(noted.highlightIndex.get(0)![0]!.note).toBe('half-written');
 		h.manager.disposeAll();
 	});
 

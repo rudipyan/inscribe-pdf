@@ -72,6 +72,13 @@ describe('desktop selection picker timing', () => {
 		fire('blur', {}, win);
 		expect(plugin.hideActiveMenu).toHaveBeenCalledOnce();
 	});
+	it('closes a note with unsaved text together with its window', async () => {
+		const { plugin, fire, win, doc } = await setup();
+		const note = plugin.unsavedNote = { el: { ownerDocument: doc }, hide: vi.fn() };
+		fire('unload', {}, win);
+		expect(note.hide).toHaveBeenCalledOnce();
+		expect(plugin.unsavedNote).toBeNull();
+	});
 	it('opens the annotation actions from both normal clicks and the explicit remove command', async () => {
 		const { plugin } = await setup();
 		const click = { captured: true };

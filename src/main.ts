@@ -478,6 +478,8 @@ export default class PdfHighlighterPlugin extends Plugin {
 	/** Tracks whichever of our popups is currently open, so they can be dismissed
 	 * or repositioned together and so we never show two at once. */
 	private activePopup: IconPopup | null = null;
+	/** A note with unsaved text that the user has clicked away from. It stays on screen beside any menu. */
+	private unsavedNote: IconPopup | null = null;
 	private selectionActionsPopup: IconPopup | null = null;
 	private pdfContextMenu: Menu | null = null;
 	private pomodoro: PomodoroTimer | null = null;
@@ -858,6 +860,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 			if (this.lastPdfClick?.capture.pdfView.containerEl.ownerDocument === ownerDocument) this.lastPdfClick = null;
 			if (this.selectionAtPress?.anchorNode?.ownerDocument === ownerDocument || this.selectionAtPress?.focusNode?.ownerDocument === ownerDocument) this.selectionAtPress = null;
 			if (this.activePopup?.el.ownerDocument === ownerDocument) this.hideActiveMenu();
+			if (this.unsavedNote?.el.ownerDocument === ownerDocument) this.closeNote(this.unsavedNote);
 			for (const [right, state] of this.annotationToolbars) {
 				if (right.ownerDocument !== ownerDocument) continue;
 				this.clearAnnotationToolbarAppearance(state);
@@ -1224,6 +1227,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 		this.lastPdfClick = null;
 		this.invalidateHighlightIndex();
 		this.hideActiveMenu();
+		if (this.unsavedNote) this.closeNote(this.unsavedNote);
 		for (const ownerDocument of [...this.pdfFocusModes.keys()]) this.exitPdfFocusMode(ownerDocument, false);
 		for (const { controller } of this.pdfReadingLayouts.values()) controller.dispose();
 		this.pdfReadingLayouts.clear();
@@ -1470,16 +1474,36 @@ export default class PdfHighlighterPlugin extends Plugin {
 	private openPdfNoteEditor(doc: Document, position: { x: number; y: number }, initial: string,
 		onSave: (note: string) => Promise<boolean>, inputLabel?: string) {
 		this.hideActiveMenu();
-		let popup: IconPopup;
-		const close = () => { if (this.activePopup === popup) this.hideActiveMenu(); };
-		popup = showNoteEditorPopup(this.app, doc, { x: position.x, y: position.y }, {
+		if (this.unsavedNote) {
+			this.unsavedNote.el.querySelector('textarea')?.focus();
+			new Notice('Save or cancel the open note first.');
+			return;
+		}
+		let note: IconPopup;
+		const close = () => this.closeNote(note);
+		note = showNoteEditorPopup(this.app, doc, { x: position.x, y: position.y }, {
 			initial,
 			onSave,
 			inputLabel,
 			onSaved: close,
 			onCancel: close,
+			onFocus: () => {
+				if (this.unsavedNote !== note) return;
+				this.unsavedNote = null;
+				this.hideActiveMenu();
+				this.activePopup = note;
+			},
 		});
-		this.activePopup = popup;
+		this.activePopup = note;
+	}
+
+	/** Closes a note even if it has unsaved text: it was saved or cancelled, or its window is closing. */
+	private closeNote(note: IconPopup) {
+		note.hide();
+		if (this.unsavedNote === note) this.unsavedNote = null;
+		if (this.activePopup !== note) return;
+		this.activePopup = null;
+		this.hideActiveMenu();
 	}
 
 	private openPdfContextMenu(doc: Document, event: MouseEvent) {
@@ -2334,14 +2358,18 @@ export default class PdfHighlighterPlugin extends Plugin {
 		if (typeof nodeType !== 'number' || !Number.isInteger(nodeType) || nodeType < 1 || nodeType > 12) return false;
 		// Avoid `instanceof Node`: PDF panes can live in a popout window with a
 		// distinct Node constructor, while Element.contains accepts that node.
-		return Boolean(this.activePopup?.el.contains(target as Node)) ||
+		return [this.activePopup, this.unsavedNote].some((popup) => popup?.el.contains(target as Node)) ||
 			Array.from(this.annotationToolbars.values()).some(({ toolbar }) => toolbar.el.contains(target as Node));
 	}
 
+	/** Closes whatever is open. A note with unsaved text only steps aside, see closeNote(). */
 	private hideActiveMenu() {
 		this.clearSelectedAnnotation();
 		this.menuGeneration++;
-		this.activePopup?.hide();
+		const unsaved = [this.activePopup, this.unsavedNote].find((popup) => popup?.hasUnsavedText) ?? null;
+		if (this.activePopup !== unsaved) this.activePopup?.hide();
+		if (this.unsavedNote !== unsaved) this.unsavedNote?.hide();
+		this.unsavedNote = unsaved;
 		this.activePopup = null;
 		this.selectionActionsPopup = null;
 	}
@@ -3781,8 +3809,9 @@ export default class PdfHighlighterPlugin extends Plugin {
 		target: HighlightTarget,
 		note: string,
 	): Promise<boolean> {
-		if (!this.isCapturedPdfCurrent(capture)) {
-			new Notice('Inscribe PDF: the PDF view changed before this note could be saved.');
+		// The note may outlive the view it was opened in; saving only needs the file.
+		if (!this.isCapturedPdfFileCurrent(capture)) {
+			new Notice('Inscribe PDF: this PDF was moved or deleted before the note could be saved.');
 			return false;
 		}
 		try {
