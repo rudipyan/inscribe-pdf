@@ -27,6 +27,7 @@ import {
 	type PdfPageProxyLike,
 	type PdfPageViewLike,
 } from './pdf-in-place';
+import { matchesSavedPdf, savedPdfLength, wholePdf, type SavedPdf } from './saved-pdf';
 
 export interface RenderedPdfNoteAnnotation {
 	color?: ArrayLike<number> | null;
@@ -155,7 +156,7 @@ export interface ActivePdfView {
 	 * PDF annotations in place. Unsupported versions use the normal reload path. */
 	/** Arm the file-change guard immediately before a plugin-owned write. */
 	previewPdfUpdate(bytes: Uint8Array, pageIndexes: number[], onReady?: () => void): PdfUpdatePreview;
-	prepareInPlacePdfWrite(bytes: Uint8Array, outputFingerprint?: string, expectedMtime?: number): Promise<InPlacePdfWriteToken | null>;
+	prepareInPlacePdfWrite(output: Uint8Array | SavedPdf, outputFingerprint?: string, expectedMtime?: number): Promise<InPlacePdfWriteToken | null>;
 	/** Refresh changed page images and annotation layers while retaining the
 	 * existing page DOM and reading position. */
 	refreshAnnotationsInPlace(
@@ -291,10 +292,9 @@ interface RawPdfView {
 
 interface InPlaceWriteExpectation {
 	writeId: number;
-	fingerprint: string;
+	saved: SavedPdf;
 	startedAt: number;
 	writePending: boolean;
-	expectedByteLength: number;
 	expectedMtime?: number;
 }
 
@@ -552,11 +552,11 @@ function installInPlaceReloadGuard(view: RawPdfView, app: App): InPlacePdfViewSt
 		const isExpectationCurrent = () => isCurrent() &&
 			activeState.latestWriteId === expectation.writeId && activeState.latestExpectation === expectation;
 		const stat = file.stat;
-		// Session writes supply the exact timestamp passed to modifyBinary.
-		if (expectation.expectedMtime !== undefined && stat?.size === expectation.expectedByteLength &&
+		// Session writes supply the exact timestamp passed to the vault.
+		if (expectation.expectedMtime !== undefined && stat?.size === savedPdfLength(expectation.saved) &&
 			stat.mtime === expectation.expectedMtime) return;
 		return (async () => {
-			let currentFingerprint: string | null = null;
+			let matches = false;
 			try {
 				const currentBytes = new Uint8Array(await activeState.app.vault.readBinary(file));
 				if (!isCurrent()) return;
@@ -564,7 +564,7 @@ function installInPlaceReloadGuard(view: RawPdfView, app: App): InPlacePdfViewSt
 					markNotificationForRecheck(activeState);
 					return;
 				}
-				currentFingerprint = await fingerprintPdfBytes(currentBytes);
+				matches = await matchesSavedPdf(expectation.saved, currentBytes);
 				if (!isCurrent()) return;
 				if (!isExpectationCurrent()) {
 					markNotificationForRecheck(activeState);
@@ -586,9 +586,8 @@ function installInPlaceReloadGuard(view: RawPdfView, app: App): InPlacePdfViewSt
 				markNotificationForRecheck(activeState);
 				return;
 			}
-			if (currentFingerprint && shouldSuppressPdfViewReload({
-				expectedFingerprint: expectation.fingerprint,
-				currentFingerprint,
+			if (shouldSuppressPdfViewReload({
+				matches,
 				// A notification may start during the write and finish hashing
 				// after the completion timestamp has been recorded.
 				startedAt: expectation.writePending ? eventAt : Math.min(eventAt, expectation.startedAt),
@@ -1357,7 +1356,7 @@ function buildPdfView(leaf: WorkspaceLeaf, app: App): ActivePdfView | null {
 			return preview;
 		},
 
-		async prepareInPlacePdfWrite(bytes: Uint8Array, outputFingerprint?: string, expectedMtime?: number): Promise<InPlacePdfWriteToken | null> {
+		async prepareInPlacePdfWrite(output: Uint8Array | SavedPdf, outputFingerprint?: string, expectedMtime?: number): Promise<InPlacePdfWriteToken | null> {
 			if (!canRefreshInPlace(view)) {
 				console.warn('Inscribe PDF: this viewer does not expose the required in-place refresh APIs.');
 				return null;
@@ -1368,15 +1367,15 @@ function buildPdfView(leaf: WorkspaceLeaf, app: App): ActivePdfView | null {
 			const requestId = ++state.writeRequestId;
 			const writeId = ++inPlaceWriteId;
 			try {
-				const fingerprint = outputFingerprint ?? await fingerprintPdfBytes(bytes);
+				const saved = output instanceof Uint8Array
+					? wholePdf(output.byteLength, outputFingerprint ?? await fingerprintPdfBytes(output)) : output;
 				if (state.disposed || inPlacePdfViewStates.get(view) !== state ||
 					state.reloadGeneration !== generation || state.writeRequestId !== requestId || view.file !== file) return null;
 				state.latestWriteId = writeId;
 				state.latestExpectation = {
-					writeId, fingerprint, startedAt: Date.now(), writePending: true,
-					expectedByteLength: bytes.byteLength, expectedMtime,
+					writeId, saved, startedAt: Date.now(), writePending: true, expectedMtime,
 				};
-				return { fingerprint, generation, writeId };
+				return { generation, writeId };
 			} catch (error) {
 				console.warn('Inscribe PDF: could not prepare an in-place PDF update', error);
 				return null;

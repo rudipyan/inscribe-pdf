@@ -6,7 +6,6 @@ export interface PdfPageProxyLike {
 }
 
 export interface InPlacePdfWriteToken {
-	fingerprint: string;
 	generation: number;
 	writeId: number;
 }
@@ -174,14 +173,13 @@ export async function refreshPageAnnotationLayer(
 }
 
 export function shouldSuppressPdfViewReload(options: {
-	expectedFingerprint: string;
-	currentFingerprint: string;
+	matches: boolean;
 	startedAt: number;
 	now: number;
 	windowMs: number;
 }): boolean {
 	const age = options.now - options.startedAt;
-	return age >= 0 && age <= options.windowMs && options.expectedFingerprint === options.currentFingerprint;
+	return age >= 0 && age <= options.windowMs && options.matches;
 }
 
 export async function fingerprintPdfBytes(bytes: Uint8Array): Promise<string> {

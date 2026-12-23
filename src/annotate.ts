@@ -9,6 +9,7 @@ import { PDFDocument, PDFObject, PDFName, PDFArray, PDFDict, PDFNumber, PDFHexSt
 import type { PDFContext } from '@cantoo/pdf-lib';
 import { boxesOverlap, type PdfBox } from './geometry';
 import { normalizeQuote } from './pdf-text-extraction';
+import { readUpdateEnd, writeUntracked } from './pdf-update';
 
 export type DocumentSnapshot = ReturnType<PDFDocument['takeSnapshot']>;
 export type IncrementalSaveMode = 'classic-xref' | 'xref-stream' | 'full-rewrite';
@@ -455,42 +456,7 @@ export function verifyIncrementalTail(
 	incrementalMode: Exclude<IncrementalSaveMode, 'full-rewrite'>,
 	expectedPrevXRef: number,
 ): void {
-	if (fullBytes.byteLength <= baseBytes.byteLength) {
-		throw new Error('Inscribe PDF: incremental save produced an empty update.');
-	}
-	const tailStart = Math.max(baseBytes.byteLength, fullBytes.byteLength - 256);
-	const tail = new TextDecoder('latin1').decode(fullBytes.subarray(tailStart));
-	const match = /startxref\s+(\d+)\s+%%EOF\s*$/.exec(tail);
-	if (!match) {
-		throw new Error('Inscribe PDF: incremental PDF tail is missing a valid startxref/EOF marker.');
-	}
-	const xrefOffset = Number(match[1]);
-	if (!Number.isSafeInteger(xrefOffset) || xrefOffset < baseBytes.byteLength || xrefOffset >= fullBytes.byteLength) {
-		throw new Error('Inscribe PDF: incremental startxref offset is out of range.');
-	}
-	let offset = xrefOffset;
-	while (offset < fullBytes.byteLength && (fullBytes[offset] === 0x20 || fullBytes[offset] === 0x09 || fullBytes[offset] === 0x0a || fullBytes[offset] === 0x0d)) {
-		offset++;
-	}
-	if (incrementalMode === 'classic-xref') {
-		const xrefSection = new TextDecoder('latin1').decode(fullBytes.subarray(offset));
-		if (!xrefSection.startsWith('xref')) {
-			throw new Error('Inscribe PDF: incremental classic xref section is malformed.');
-		}
-		if (expectedPrevXRef > 0 && !new RegExp(`/Prev\\s+${expectedPrevXRef}\\b`).test(xrefSection)) {
-			throw new Error('Inscribe PDF: incremental trailer is missing the expected /Prev offset.');
-		}
-		return;
-	}
-	const streamHeaderBytes = fullBytes.subarray(offset, Math.min(fullBytes.byteLength, offset + 512));
-	const streamHeader = new TextDecoder('latin1').decode(streamHeaderBytes);
-	const dictHeader = streamHeader.split(/\bstream\b/, 1)[0] ?? streamHeader;
-	if (!/^\d+\s+\d+\s+obj\b/.test(dictHeader) || !/\/Type\s*\/XRef\b/.test(dictHeader)) {
-		throw new Error('Inscribe PDF: incremental XRef stream header is malformed.');
-	}
-	if (expectedPrevXRef > 0 && !new RegExp(`/Prev\\s+${expectedPrevXRef}\\b`).test(dictHeader)) {
-		throw new Error('Inscribe PDF: incremental XRef stream is missing the expected /Prev offset.');
-	}
+	readUpdateEnd(fullBytes.subarray(baseBytes.byteLength), baseBytes.byteLength, incrementalMode, expectedPrevXRef);
 }
 
 /** Serializes the current session PDF either as an O(changed) incremental tail
@@ -512,10 +478,10 @@ export async function serializeSessionBytes(
 		}
 		return savedBytes;
 	}
-	const delta = await pdfDoc.saveIncremental(baseSnapshot, {
+	const delta = await writeUntracked(pdfDoc, () => pdfDoc.saveIncremental(baseSnapshot, {
 		useObjectStreams: incrementalMode === 'xref-stream',
 		objectsPerTick: 1500,
-	});
+	}));
 	const fullBytes = new Uint8Array(baseBytes.byteLength + delta.byteLength);
 	fullBytes.set(baseBytes, 0);
 	fullBytes.set(delta, baseBytes.byteLength);

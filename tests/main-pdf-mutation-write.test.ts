@@ -1,3 +1,4 @@
+import { PDFDocument } from '@cantoo/pdf-lib';
 import { describe, expect, it, vi } from 'vitest';
 
 const internals = vi.hoisted(() => ({ views: [] as any[] }));
@@ -15,11 +16,12 @@ vi.mock('../src/obsidian-pdf-internals', async (importOriginal) => {
 });
 
 import StudyPdf from '../src/main';
+import { wholePdf } from '../src/saved-pdf';
 
 function setup(duringPrepare?: () => void) {
 	const plugin = new StudyPdf() as any;
 	const file = { path: 'article.pdf', stat: { mtime: 1, size: 1 } };
-	const token = { fingerprint: 'prepared', generation: 1, writeId: 1 };
+	const token = { generation: 1, writeId: 1 };
 	let stored = new Uint8Array([1]);
 	const preview = { dispose: vi.fn() };
 	const view = {
@@ -107,9 +109,11 @@ describe('PDF mutation final byte check', () => {
 });
 
 describe('session disk writes', () => {
+	const SAVED = wholePdf(1, 'verified');
+
 	function context() {
 		return {
-			fingerprint: 'verified', pagesToRefresh: [], canvasRevisions: new Map<number, number>(), flushRevision: 1, alreadyVisuallyRefreshed: true,
+			saved: SAVED, pagesToRefresh: [], canvasRevisions: new Map<number, number>(), flushRevision: 1, alreadyVisuallyRefreshed: true,
 			isRevisionCurrent: () => true, isDiskStatCurrent: vi.fn(() => true), markOwnWriteStarted: vi.fn(),
 		};
 	}
@@ -122,10 +126,44 @@ describe('session disk writes', () => {
 		await f.plugin.writeSessionBytesToDisk(f.file, new Uint8Array([2]), write);
 		const mtime = write.markOwnWriteStarted.mock.calls[0]?.[0];
 		expect(f.modifyBinary).toHaveBeenCalledExactlyOnceWith(f.file, expect.any(ArrayBuffer), { mtime });
-		expect(f.view.prepareInPlacePdfWrite).toHaveBeenCalledWith(new Uint8Array([2]), 'verified', mtime);
+		expect(f.view.prepareInPlacePdfWrite).toHaveBeenCalledWith(SAVED, undefined, mtime);
 		expect(acknowledge).toHaveBeenCalledExactlyOnceWith(f.token);
 		expect(f.view.refreshAnnotationsInPlace).not.toHaveBeenCalled();
 		expect(f.readBinary).not.toHaveBeenCalled();
+	});
+
+	it('adds only the new part when the session asks for an append', async () => {
+		const f = setup();
+		Object.assign(f.view, { acknowledgeInPlacePdfWrite: () => true });
+		const appendBinary = vi.fn(async () => {});
+		f.plugin.app.vault.appendBinary = appendBinary;
+		const write = context();
+		await f.plugin.writeSessionBytesToDisk(f.file, new Uint8Array([2, 3]), write, true);
+		const mtime = write.markOwnWriteStarted.mock.calls[0]?.[0];
+		expect(appendBinary).toHaveBeenCalledExactlyOnceWith(f.file, new Uint8Array([2, 3]).buffer, { mtime });
+		expect(f.modifyBinary).not.toHaveBeenCalled();
+	});
+
+	it.each([[true, 'adds'], [false, 'writes the whole PDF']])('with append support %s, a session %s', async (supported) => {
+		const f = setup();
+		const adapter = { stat: vi.fn(async () => f.file.stat) };
+		Object.assign(f.plugin.app, { workspace: { getLeavesOfType: () => [] } });
+		Object.assign(f.plugin.app.vault, { adapter }, supported ? { appendBinary: vi.fn() } : {});
+		const written: boolean[] = [];
+		f.plugin.writeSessionBytesToDisk = vi.fn(async (_file, bytes: Uint8Array, _context, append = false) => {
+			written.push(append);
+			f.externalWrite(append ? [...f.stored(), ...bytes] : [...bytes]);
+			f.file.stat.size = f.stored().byteLength;
+		});
+		const doc = await PDFDocument.create();
+		doc.addPage([400, 300]);
+		f.externalWrite([...await doc.save()]);
+		f.file.stat.size = f.stored().byteLength;
+		const sessions = f.plugin.createSessionManager();
+		await sessions.mutate(f.file, { kind: 'add-page-note', pageIndex: 0, point: { x: 50, y: 50 }, note: 'note' });
+		await sessions.flushNow(f.file.path);
+		expect(written).toEqual([supported]);
+		expect(adapter.stat).toHaveBeenCalledTimes(supported ? 1 : 0);
 	});
 
 	it('passes only the view projection to PDF.js on a baked-highlight refresh', async () => {

@@ -1,5 +1,5 @@
 import { showHighlightEndpoints } from './ui/highlight-endpoints';
-import { Component, FileView, Menu, Notice, Platform, Plugin, TFile } from 'obsidian';
+import { Component, FileView, Menu, Notice, Platform, Plugin, TFile, type DataWriteOptions } from 'obsidian';
 import {
 	getActivePdfView,
 	getAllPdfViews,
@@ -8,6 +8,7 @@ import {
 	type PdfNoteLayerWatcher,
 } from './obsidian-pdf-internals';
 import { fingerprintPdfBytes, type InPlacePdfWriteToken } from './pdf-in-place';
+import { savedPdfLength } from './saved-pdf';
 import type { PdfUpdatePreview } from './pdf-update-preview';
 import { showIconPopup, showNoteEditorPopup, type IconPopup, type PopupAnchor, type PopupButton } from './ui/icon-popup';
 import { PomodoroTimer } from './pomodoro';
@@ -234,6 +235,11 @@ interface PdfOverlayViewState {
 	entries: readonly PendingOverlayEntry[];
 	projecting?: { document: unknown; done?: Promise<void>; retry?: boolean };
 	unsupportedDocument?: unknown;
+}
+
+/** `appendBinary` arrived in Obsidian 1.12.3, after the oldest version this plugin supports. */
+interface AppendingVault {
+	appendBinary?(file: TFile, data: ArrayBuffer, options?: DataWriteOptions): Promise<void>;
 }
 
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
@@ -4125,10 +4131,18 @@ export default class PdfHighlighterPlugin extends Plugin {
 			? { debounceMs: 5000, maxWaitMs: 15000, maxOpenSessions: 2, maxCleanBaseBytes: 60 * 1024 * 1024 }
 			: undefined;
 		return new PdfSessionManager<TFile>({
-			readBinary: async (file) => new Uint8Array(await this.app.vault.readBinary(file)),
-			writeBinary: async (file, bytes, context) => {
-				await this.writeSessionBytesToDisk(file, bytes, context);
+			readBinary: async (file) => {
+				const started = performance.now();
+				const bytes = new Uint8Array(await this.app.vault.readBinary(file));
+				this.diagnostics.record('read', `${file.path}: ${bytes.byteLength} bytes in ${Math.round(performance.now() - started)}ms`);
+				return bytes;
 			},
+			writeBinary: (file, bytes, context) => this.writeSessionBytesToDisk(file, bytes, context),
+			// On iPad and iPhone a whole-file write first empties the PDF and deletes it when a part
+			// fails. An append leaves everything already saved in place.
+			appendBinary: (this.app.vault as AppendingVault).appendBinary
+				? (file, block, context) => this.writeSessionBytesToDisk(file, block, context, true) : undefined,
+			statFile: (file) => this.app.vault.adapter.stat(file.path),
 			writeConflictCopy: async (file, bytes) => {
 				const slash = file.path.lastIndexOf('/');
 				const parent = file.path.slice(0, Math.max(0, slash));
@@ -4186,6 +4200,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 		file: TFile,
 		bytes: Uint8Array,
 		context: PdfSessionWriteContext,
+		append = false,
 	): Promise<void> {
 		const path = normalizeVaultRelativePath(file.path);
 		await this.pdfMutationCoordinator.runExclusive(path, async () => {
@@ -4225,7 +4240,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 							const state = this.pendingHighlightOverlays.get(view.containerEl);
 							const canonicalFallback = state?.unsupportedDocument !== undefined &&
 								state.unsupportedDocument === view.getRenderDocumentIdentity?.();
-							if (!canonicalFallback) token = await view.prepareInPlacePdfWrite(bytes, context.fingerprint, writeMtime);
+							if (!canonicalFallback) token = await view.prepareInPlacePdfWrite(context.saved, undefined, writeMtime);
 						} catch {
 							token = null;
 						}
@@ -4241,10 +4256,16 @@ export default class PdfHighlighterPlugin extends Plugin {
 					}
 				}
 				if (!context.isDiskStatCurrent()) throw new PdfDiskChangedBeforeWriteError('The PDF changed while preparing the background save.');
-				this.diagnostics.record('save', `${path}: ${bytes.byteLength} bytes, ${inPlace.length} in-place, ${fallback.length} reload`);
 				context.markOwnWriteStarted(writeMtime);
-				await this.app.vault.modifyBinary(file, toArrayBuffer(bytes), { mtime: writeMtime });
+				const started = performance.now();
+				const data = toArrayBuffer(bytes);
+				const vault: AppendingVault = this.app.vault;
+				if (append) await vault.appendBinary!(file, data, { mtime: writeMtime });
+				else await this.app.vault.modifyBinary(file, data, { mtime: writeMtime });
+				this.diagnostics.record('save', `${path}: ${append ? 'added' : 'wrote'} ${bytes.byteLength} of ${savedPdfLength(context.saved)} bytes in ` +
+					`${Math.round(performance.now() - started)}ms, ${inPlace.length} in-place, ${fallback.length} reload`);
 			} catch (error) {
+				this.diagnostics.record('save', `${path}: failed, ${error instanceof Error ? error.message : String(error)}`);
 				cleanupTokens();
 				throw error;
 			}

@@ -97,12 +97,9 @@ describe('refreshPageCanvas', () => {
 });
 
 describe('shouldSuppressPdfViewReload', () => {
-	const expectedFingerprint = 'a'.repeat(64);
-
 	it('suppresses only the exact plugin-written bytes inside the short event window', () => {
 		expect(shouldSuppressPdfViewReload({
-			expectedFingerprint,
-			currentFingerprint: expectedFingerprint,
+			matches: true,
 			startedAt: 100,
 			now: 300,
 			windowMs: 2500,
@@ -111,15 +108,13 @@ describe('shouldSuppressPdfViewReload', () => {
 
 	it('allows external edits and later reloads through', () => {
 		expect(shouldSuppressPdfViewReload({
-			expectedFingerprint,
-			currentFingerprint: 'b'.repeat(64),
+			matches: false,
 			startedAt: 100,
 			now: 300,
 			windowMs: 2500,
 		})).toBe(false);
 		expect(shouldSuppressPdfViewReload({
-			expectedFingerprint,
-			currentFingerprint: expectedFingerprint,
+			matches: true,
 			startedAt: 100,
 			now: 3000,
 			windowMs: 2500,

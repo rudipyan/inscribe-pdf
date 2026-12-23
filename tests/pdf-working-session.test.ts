@@ -442,6 +442,54 @@ describe('PdfSessionManager incremental saves, batching, conflicts, and undo/red
 		h.manager.disposeAll();
 	});
 
+	it('keeps a finished background load when reading resumes while the PDF is being parsed', async () => {
+		const h = createHarness(await makeFixturePdfBytes());
+		let idle = true;
+		const load = PDFDocument.load.bind(PDFDocument);
+		vi.spyOn(PDFDocument, 'load').mockImplementationOnce(async (...args: Parameters<typeof PDFDocument.load>) => {
+			idle = false;
+			return load(...args);
+		});
+
+		expect(await h.manager.warmSession(h.file, () => idle)).toBe(true);
+		expect(h.manager.hasLoadedSession(h.file.path)).toBe(true);
+		h.manager.disposeAll();
+	});
+
+	describe('scan snapshot', () => {
+		const highlightCount = async (bytes: Uint8Array) => (await PDFDocument.load(bytes))
+			.getPage(0).node.lookupMaybe(PDFName.of('Annots'), PDFArray)?.size() ?? 0;
+
+		it('includes unsaved highlights without touching the file', async () => {
+			const h = createHarness(await makeFixturePdfBytes(), { debounceMs: 5000, maxWaitMs: 10000 });
+			await h.manager.mutate(h.file, { kind: 'add-highlights', optionsList: [makeHighlight(0, 220, YELLOW, 'unsaved quote')] });
+			h.readBinary.mockClear();
+
+			const snapshot = await h.manager.getScanSnapshot(h.file);
+
+			expect(await highlightCount(snapshot.bytes)).toBe(1);
+			expect([...snapshot.storedQuotes.byAnnotationId.get(0)!.values()]).toMatchObject([{ quote: 'unsaved quote' }]);
+			expect(h.readBinary).not.toHaveBeenCalled();
+			expect(h.writeBinary).not.toHaveBeenCalled();
+			h.manager.disposeAll();
+		});
+
+		it('identifies the same bytes a later save writes', async () => {
+			const h = createHarness(await makeFixturePdfBytes(), { debounceMs: 5000, maxWaitMs: 10000 });
+			await h.manager.mutate(h.file, { kind: 'add-highlights', optionsList: [makeHighlight(0, 220)] });
+
+			const unsaved = await h.manager.getScanSnapshot(h.file);
+			await h.manager.flushNow(h.file.path);
+			const saved = await h.manager.getScanSnapshot(h.file);
+
+			const onDisk = await fingerprintPdfBytes(h.diskBytes());
+			expect(unsaved.fingerprint).toBe(onDisk);
+			expect(saved.fingerprint).toBe(onDisk);
+			expect(await highlightCount(saved.bytes)).toBe(1);
+			h.manager.disposeAll();
+		});
+	});
+
 	it('rechecks a same-size iCloud edit that arrives during byte verification', async () => {
 		const h = createHarness(await makeFixturePdfBytes(), { debounceMs: 5000, maxWaitMs: 10000 });
 		await h.manager.mutate(h.file, { kind: 'add-highlights', optionsList: [makeHighlight(0, 220)] });

@@ -30,6 +30,8 @@ import {
 } from './annotate';
 import { fingerprintPdfBytes } from './pdf-in-place';
 import { normalizeVaultRelativePath } from './pdf-mutation';
+import { createPdfUpdate, finishedPdfLength, joinBytes, noUpdates, sameBytes, type PdfUpdates } from './pdf-update';
+import { matchesSavedPdf, savedPdfLength, wholePdf, type SavedPdf } from './saved-pdf';
 
 export const FLUSH_DEBOUNCE_MS = 5000;
 export const FLUSH_MAX_WAIT_MS = 15000;
@@ -55,6 +57,13 @@ export interface PendingOverlayEntry {
 }
 
 export type VisualRefreshMode = 'overlay-only' | 'memory-canvas-refresh';
+
+/** One moment of a PDF, with everything a highlight scan needs from it. */
+export interface PdfScanSnapshot {
+	bytes: Uint8Array;
+	fingerprint: string;
+	storedQuotes: StoredQuotesByReference;
+}
 
 export interface SessionMutationResult {
 	changed: boolean;
@@ -87,7 +96,8 @@ export type SessionMutationOp =
 	| { kind: 'add-page-note'; pageIndex: number; point: { x: number; y: number }; note: string };
 
 export interface PdfSessionWriteContext {
-	fingerprint: string;
+	/** What the file holds once this write is done. */
+	saved: SavedPdf;
 	pagesToRefresh: number[];
 	canvasRevisions: ReadonlyMap<number, number>;
 	visualBytes?: Uint8Array;
@@ -110,6 +120,10 @@ export interface PdfSessionAdapter<File extends SessionFileLike> {
 	/** Returns a fresh, owned byte snapshot for the manager to retain. */
 	readBinary(file: File): Promise<Uint8Array>;
 	writeBinary(file: File, bytes: Uint8Array, context: PdfSessionWriteContext): Promise<void>;
+	/** Adds a block to the end of the file. Without it every save writes the whole PDF. */
+	appendBinary?(file: File, block: Uint8Array, context: PdfSessionWriteContext): Promise<void>;
+	/** The file as it is on disk right now, or null when it is not there. */
+	statFile?(file: File): Promise<{ mtime: number; size: number } | null>;
 	isFileCurrent(file: File, path: string): boolean;
 	writeConflictCopy?(file: File, bytes: Uint8Array): Promise<string>;
 	onExternalConflict(file: File, path: string, reason: string): Promise<void> | void;
@@ -130,14 +144,29 @@ interface UndoEntry {
 	readonly canvasChanged: boolean;
 }
 
+/** One save, prepared in memory. */
+interface PreparedSave {
+	readonly revision: number;
+	readonly saved: SavedPdf;
+	/** The new part, when the rest is what `previous` already describes. */
+	readonly update?: { readonly block: Uint8Array; readonly updates: PdfUpdates };
+	readonly previous: PdfUpdates;
+	/** The complete file. Only built when something needs it. */
+	bytes(): Uint8Array;
+}
+
 interface PdfWorkingSession<File extends SessionFileLike> {
 	file: File;
 	path: string;
 	baseBytes: Uint8Array;
+	/** The file as first read. Differs from `contentFingerprint` once an encrypted PDF is converted. */
 	baseFingerprint: string;
+	contentFingerprint: string;
 	basePrevStartXRef: number;
-	lastDiskFingerprint: string;
-	lastDiskByteLength: number;
+	updates: PdfUpdates;
+	disk: SavedPdf;
+	/** The save on its way to disk, or an append that failed and may have arrived in part. */
+	writing: PreparedSave | null;
 	recentOwnWriteByteLengths: Map<number, number>;
 	externalVerifyInFlight: boolean;
 	openedStat: { mtime: number; size: number };
@@ -156,10 +185,11 @@ interface PdfWorkingSession<File extends SessionFileLike> {
 	pageNotes: Map<number, ReturnType<typeof getSessionPageNotes>>;
 	overlayPages: Set<number>;
 	pendingAddedRefs: Map<string, PendingOverlayEntry>;
-	cachedSerialized: { revision: number; bytes: Uint8Array; fingerprint?: string } | null;
+	preparedSave: PreparedSave | null;
 	highlightIndex: HighlightIndex;
 	sessionFingerprint: string;
-	acceptedCleanFingerprints: Set<string>;
+	/** The last save, while the document still equals it. */
+	acceptedSave: SavedPdf | null;
 	undoStack: UndoEntry[];
 	undoCursor: number;
 	debounceTimer: ReturnType<typeof setTimeout> | null;
@@ -177,7 +207,7 @@ interface PdfWorkingSession<File extends SessionFileLike> {
 }
 
 type SuspendedSession<File extends SessionFileLike> = Pick<PdfWorkingSession<File>,
-	'file' | 'path' | 'lastDiskFingerprint' | 'openedStat' | 'revision' | 'sessionFingerprint' |
+	'file' | 'path' | 'disk' | 'openedStat' | 'revision' | 'sessionFingerprint' |
 	'pendingAddedRefs' | 'overlayPages' | 'standaloneRefs' | 'pageNotes' | 'undoStack' | 'undoCursor' | 'canvasDirtyRevision' |
 	'externalModifyEpoch' | 'externalVerifyInFlight'
 >;
@@ -213,6 +243,7 @@ export class PdfSessionManager<File extends SessionFileLike> {
 	private readonly suspended = new Map<string, SuspendedSession<File>>();
 	private readonly pendingMutations = new Set<Promise<unknown>>();
 	private readonly opening = new Map<string, Promise<PdfWorkingSession<File>>>();
+	private readonly fingerprints = new WeakMap<SavedPdf, Promise<string>>();
 	private readonly adapter: PdfSessionAdapter<File>;
 	private readonly debounceMs: number;
 	private readonly maxWaitMs: number;
@@ -304,13 +335,10 @@ export class PdfSessionManager<File extends SessionFileLike> {
 	): Promise<StoredQuotesByReference | null> {
 		const key = normalizeVaultRelativePath(path);
 		const session = this.sessions.get(key);
-		if (!session || session.disposed || session.revision > session.flushedRevision ||
-			session.lastDiskFingerprint !== fingerprint) {
-			return null;
-		}
+		if (!session || session.disposed || session.revision > session.flushedRevision) return null;
 		return this.enqueueInMemory(session, async () => {
 			if (session.disposed || session.revision > session.flushedRevision ||
-				session.lastDiskFingerprint !== fingerprint) {
+				await this.fingerprintOf(session, session.disk) !== fingerprint) {
 				return null;
 			}
 			return getStoredQuotesFromDoc(session.pdfDoc, options);
@@ -352,6 +380,26 @@ export class PdfSessionManager<File extends SessionFileLike> {
 				this.indexPage(session, pageIndex);
 			}
 			return session.highlightIndex;
+		});
+	}
+
+	/** The PDF as it stands in memory, unsaved edits included, for read-only scans.
+	 * The fingerprint is the one its file has, or will have once those edits are saved. */
+	async getScanSnapshot(file: File, options?: StoredQuotesOptions): Promise<PdfScanSnapshot> {
+		const key = normalizeVaultRelativePath(file.path);
+		const existing = this.sessions.get(key);
+		if (existing && this.isCleanSessionStale(existing, file)) this.dropSession(key);
+		const session = await this.ensureSession(file);
+		return this.enqueueInMemory(session, async () => {
+			if (session.conflictError) throw session.conflictError;
+			session.lastUsed = ++this.useCounter;
+			const storedQuotes = await getStoredQuotesFromDoc(session.pdfDoc, options);
+			const unsaved = session.revision > session.flushedRevision ? await this.prepareSave(session) : null;
+			const saved = unsaved?.saved ?? session.disk;
+			const bytes = unsaved ? unsaved.bytes()
+				: saved.tail.byteLength ? joinBytes(session.baseBytes, saved.tail)
+				: saved.baseFingerprint === session.baseFingerprint ? session.baseBytes : await this.serialize(session);
+			return { bytes, fingerprint: await this.fingerprintOf(session, saved, bytes), storedQuotes };
 		});
 	}
 
@@ -501,7 +549,7 @@ export class PdfSessionManager<File extends SessionFileLike> {
 			}
 
 			if (activeOp.kind === 'resize') {
-				this.assertTargetMatchesSession(session, activeOp.target);
+				await this.assertTargetMatchesSession(session, activeOp.target);
 				const patches = resizeHighlightInDoc(session.pdfDoc, session.baseSnapshot, activeOp.target, activeOp.edit);
 				const key = targetRefKey(activeOp.target);
 				const pending = session.pendingAddedRefs.get(key);
@@ -512,7 +560,7 @@ export class PdfSessionManager<File extends SessionFileLike> {
 			}
 
 			if (activeOp.kind === 'recolor') {
-				this.assertTargetMatchesSession(session, activeOp.target);
+				await this.assertTargetMatchesSession(session, activeOp.target);
 				const { updatedCount, patches } = recolorHighlightInDoc(session.pdfDoc, session.baseSnapshot, {
 					pageIndex: activeOp.target.pageIndex,
 					objectNumber: activeOp.target.objectNumber,
@@ -553,7 +601,7 @@ export class PdfSessionManager<File extends SessionFileLike> {
 			}
 
 			if (activeOp.kind === 'set-note') {
-				const effectiveTarget = this.resolveTargetForNote(session, activeOp.target);
+				const effectiveTarget = await this.resolveTargetForNote(session, activeOp.target);
 				const { updatedCount, patches } = setHighlightNoteInDoc(session.pdfDoc, session.baseSnapshot, {
 					pageIndex: effectiveTarget.pageIndex,
 					objectNumber: effectiveTarget.objectNumber,
@@ -583,7 +631,7 @@ export class PdfSessionManager<File extends SessionFileLike> {
 			}
 
 			if (activeOp.kind === 'remove') {
-				this.assertTargetMatchesSession(session, activeOp.target);
+				await this.assertTargetMatchesSession(session, activeOp.target);
 				const { removedCount, removedRef, patches } = removeHighlightInDoc(
 					session.pdfDoc,
 					session.baseSnapshot,
@@ -755,7 +803,7 @@ export class PdfSessionManager<File extends SessionFileLike> {
 		}
 		this.pruneRecentOwnWriteSizes(session);
 		if (currentStatSize !== undefined) {
-			if (currentStatSize === session.lastDiskByteLength) {
+			if (currentStatSize === savedPdfLength(session.disk)) {
 				void this.verifyCleanSessionAgainstDisk(session);
 				return false;
 			}
@@ -779,11 +827,10 @@ export class PdfSessionManager<File extends SessionFileLike> {
 				const path = session.path;
 				const { size, mtime } = file.stat;
 				const epoch = session.externalModifyEpoch;
-				const bytes = await this.adapter.readBinary(file);
-				const fingerprint = await fingerprintPdfBytes(bytes);
+				const matches = await matchesSavedPdf(session.disk, await this.adapter.readBinary(file));
 				if (this.suspended.get(session.path) !== session) return;
 				if (session.path !== path || file.stat.size !== size || file.stat.mtime !== mtime || session.externalModifyEpoch !== epoch) continue;
-				if (fingerprint === session.lastDiskFingerprint) session.openedStat = { size, mtime };
+				if (matches) session.openedStat = { size, mtime };
 				else this.dropSession(path);
 				return;
 			}
@@ -806,9 +853,7 @@ export class PdfSessionManager<File extends SessionFileLike> {
 				const { mtime, size } = session.file.stat;
 				let matches: boolean;
 				try {
-					const diskBytes = await this.adapter.readBinary(session.file);
-					matches = diskBytes.byteLength === session.lastDiskByteLength &&
-						await fingerprintPdfBytes(diskBytes) === session.lastDiskFingerprint;
+					matches = await matchesSavedPdf(session.disk, await this.adapter.readBinary(session.file));
 				} catch {
 					if (session.path !== path || session.externalModifyEpoch !== epoch) continue;
 					return; // A temporary read failure is not evidence that the PDF changed.
@@ -816,7 +861,7 @@ export class PdfSessionManager<File extends SessionFileLike> {
 				if (session.disposed || session.isFlushing || session.revision > session.flushedRevision) return;
 				if (session.externalModifyEpoch !== epoch || session.file.stat.mtime !== mtime || session.file.stat.size !== size) continue;
 				if (matches) {
-					session.openedStat = { mtime, size: session.lastDiskByteLength };
+					session.openedStat = { mtime, size: savedPdfLength(session.disk) };
 					session.diskCheckRequired = false;
 					this.adapter.onDiskVerified?.(session.file);
 				} else this.dropSession(session.path);
@@ -919,31 +964,41 @@ export class PdfSessionManager<File extends SessionFileLike> {
 			};
 			assertCurrentPath();
 			const openedStat = { ...file.stat };
-			const baseBytes = await this.adapter.readBinary(file);
+			const bytes = await this.adapter.readBinary(file);
 			if (canStart && !canStart()) throw new PdfPrewarmCancelled();
+			// Leave out what an interrupted save left behind. The next save then writes the PDF whole.
+			const finished = finishedPdfLength(bytes);
+			const baseBytes = finished < bytes.byteLength ? bytes.slice(0, finished) : bytes;
 			const baseFingerprint = await fingerprintPdfBytes(baseBytes);
 			assertCurrentPath();
 			if (canStart && !canStart()) throw new PdfPrewarmCancelled();
 			this.evictCleanSessionsIfNeeded({ path: key, bytes: baseBytes.byteLength });
+			// The parse cannot be interrupted, so keep its result even if reading resumed meanwhile.
 			const loaded = await loadPdfDocForSession(baseBytes);
-			assertCurrentPath();
-			if (canStart && !canStart()) throw new PdfPrewarmCancelled();
 			const suspended = this.suspended.get(key);
-			const resume = suspended?.file === file && suspended.lastDiskFingerprint === baseFingerprint ? suspended : undefined;
-			if (suspended && !resume) this.dropSession(key);
+			const isUnchanged = suspended?.file === file && await matchesSavedPdf(suspended.disk, bytes);
+			assertCurrentPath();
+			const resume = isUnchanged && this.suspended.get(key) === suspended ? suspended : undefined;
+			if (this.suspended.has(key) && !resume) this.dropSession(key);
+			const updates = noUpdates(loaded.basePrevStartXRef);
+			const disk: SavedPdf = {
+				baseLength: finished, baseFingerprint, tail: finished < bytes.byteLength ? bytes.slice(finished) : updates.tail,
+			};
 			const highlightIndex: HighlightIndex = new Map();
 			const session: PdfWorkingSession<File> = {
 				file,
 				path: key,
 				baseBytes,
 				baseFingerprint,
+				contentFingerprint: baseFingerprint,
 				basePrevStartXRef: loaded.basePrevStartXRef,
-				lastDiskFingerprint: baseFingerprint,
-				lastDiskByteLength: baseBytes.byteLength,
+				updates,
+				disk,
+				writing: null,
 				recentOwnWriteByteLengths: new Map(),
 				externalVerifyInFlight: false,
 				openedStat,
-				diskCheckRequired: openedStat.size !== baseBytes.byteLength,
+				diskCheckRequired: openedStat.size !== bytes.byteLength,
 				externalModifyEpoch: 0,
 				pdfDoc: loaded.pdfDoc,
 				baseSnapshot: loaded.baseSnapshot,
@@ -957,10 +1012,10 @@ export class PdfSessionManager<File extends SessionFileLike> {
 				pageNotes: resume?.pageNotes ?? new Map<number, ReturnType<typeof getSessionPageNotes>>(),
 				overlayPages: resume?.overlayPages ?? new Set(),
 				pendingAddedRefs: resume?.pendingAddedRefs ?? new Map<string, PendingOverlayEntry>(),
-				cachedSerialized: null,
+				preparedSave: null,
 				highlightIndex,
 				sessionFingerprint: resume?.sessionFingerprint ?? baseFingerprint,
-				acceptedCleanFingerprints: new Set([baseFingerprint]),
+				acceptedSave: disk,
 				undoStack: resume ? withExplicitSnapshotTracking(loaded.pdfDoc, null, () => ({
 					result: resume.undoStack.map((entry) => ({
 						...entry, patches: entry.patches.map((patch) => copyUndoPatch(patch, loaded.pdfDoc.context)),
@@ -1002,12 +1057,12 @@ export class PdfSessionManager<File extends SessionFileLike> {
 		if (session.revision > session.flushedRevision || session.isFlushing) return false;
 		if (Date.now() - session.lastOwnWriteCompletedAt <= OWN_WRITE_EVENT_GRACE_MS) return false;
 		this.pruneRecentOwnWriteSizes(session);
-		if (file.stat.size !== session.lastDiskByteLength && !session.recentOwnWriteByteLengths.has(file.stat.size)) {
+		if (file.stat.size !== savedPdfLength(session.disk) && !session.recentOwnWriteByteLengths.has(file.stat.size)) {
 			return true;
 		}
 		// Never treat an updated mtime alone as stale after our own flush when
 		// file size still matches the bytes we wrote.
-		if (session.lastOwnWriteCompletedAt > -Infinity && file.stat.size === session.lastDiskByteLength) {
+		if (session.lastOwnWriteCompletedAt > -Infinity && file.stat.size === savedPdfLength(session.disk)) {
 			return false;
 		}
 		return session.openedStat.mtime !== file.stat.mtime || session.openedStat.size !== file.stat.size;
@@ -1020,10 +1075,10 @@ export class PdfSessionManager<File extends SessionFileLike> {
 		let mappedTargetOrder: { pageIndex: number; annotsOrder: number; geometrySignature?: string } | null = null;
 		let validatedTarget: HighlightTarget | null = null;
 		if (op.kind === 'resize' || op.kind === 'recolor' || op.kind === 'remove') {
-			this.assertTargetMatchesSession(session, op.target);
+			await this.assertTargetMatchesSession(session, op.target);
 			validatedTarget = op.target;
 		} else if (op.kind === 'set-note') {
-			validatedTarget = this.resolveTargetForNote(session, op.target);
+			validatedTarget = await this.resolveTargetForNote(session, op.target);
 		}
 		if (validatedTarget) {
 			const target = validatedTarget;
@@ -1046,7 +1101,10 @@ export class PdfSessionManager<File extends SessionFileLike> {
 		const upgraded = await loadPdfDocForSession(decryptedBase);
 		if (upgraded.incrementalMode !== 'full-rewrite' && upgraded.baseSnapshot) {
 			session.baseBytes = decryptedBase;
+			session.contentFingerprint = await fingerprintPdfBytes(decryptedBase);
 			session.basePrevStartXRef = upgraded.basePrevStartXRef;
+			session.updates = noUpdates(upgraded.basePrevStartXRef);
+			session.preparedSave = null;
 			session.pdfDoc = upgraded.pdfDoc;
 			session.baseSnapshot = upgraded.baseSnapshot;
 			session.incrementalMode = upgraded.incrementalMode;
@@ -1070,19 +1128,19 @@ export class PdfSessionManager<File extends SessionFileLike> {
 		return op;
 	}
 
-	private assertTargetMatchesSession(session: PdfWorkingSession<File>, target: HighlightTarget): void {
-		if (target.sourceFingerprint === session.sessionFingerprint ||
-			session.acceptedCleanFingerprints.has(target.sourceFingerprint)) {
-			return;
-		}
+	/** A target counts when it was read from the session itself or from the file as last saved. */
+	private async acceptsTarget(session: PdfWorkingSession<File>, { sourceFingerprint }: HighlightTarget): Promise<boolean> {
+		return sourceFingerprint === session.sessionFingerprint ||
+			session.acceptedSave !== null && sourceFingerprint === await this.fingerprintOf(session, session.acceptedSave);
+	}
+
+	private async assertTargetMatchesSession(session: PdfWorkingSession<File>, target: HighlightTarget): Promise<void> {
+		if (await this.acceptsTarget(session, target)) return;
 		throw new Error('Inscribe PDF: highlight target belongs to an earlier PDF state. Click the highlight again before changing it.');
 	}
 
-	private resolveTargetForNote(session: PdfWorkingSession<File>, target: HighlightTarget): HighlightTarget {
-		if (target.sourceFingerprint === session.sessionFingerprint ||
-			session.acceptedCleanFingerprints.has(target.sourceFingerprint)) {
-			return target;
-		}
+	private async resolveTargetForNote(session: PdfWorkingSession<File>, target: HighlightTarget): Promise<HighlightTarget> {
+		if (await this.acceptsTarget(session, target)) return target;
 		const reinspected = reinspectHighlightTargetInDoc(session.pdfDoc, target, session.sessionFingerprint);
 		if (!reinspected) {
 			throw new Error('The original highlight is no longer uniquely identifiable. Reopen its popup before trying again; your draft is still here.');
@@ -1134,7 +1192,7 @@ export class PdfSessionManager<File extends SessionFileLike> {
 
 		const nextFingerprint = await syntheticRevisionFingerprint(session.baseFingerprint, nextRevision);
 		session.sessionFingerprint = nextFingerprint;
-		session.acceptedCleanFingerprints = new Set([nextFingerprint]);
+		session.acceptedSave = null;
 		session.highlightIndex = updateHighlightIndexForPages(
 			session.pdfDoc,
 			nextFingerprint,
@@ -1145,7 +1203,7 @@ export class PdfSessionManager<File extends SessionFileLike> {
 			session.pageNotes.set(pageIndex, getSessionPageNotes(session.pdfDoc, pageIndex)
 				.filter((note) => note.subtype === 'Highlight' || session.standaloneRefs.has(note.id.replace(/R(\d*)$/, (_match, generation: string) => ':' + (generation || '0')))));
 		}
-		session.cachedSerialized = null;
+		session.preparedSave = null;
 
 		let memoryBytes: Uint8Array | undefined;
 		if (visualMode === 'memory-canvas-refresh') {
@@ -1165,6 +1223,44 @@ export class PdfSessionManager<File extends SessionFileLike> {
 			highlightIndex: session.highlightIndex,
 			sessionFingerprint: nextFingerprint,
 		};
+	}
+
+	/** Prepares unsaved edits once; saving the same revision reuses the result. */
+	private async prepareSave(session: PdfWorkingSession<File>): Promise<PreparedSave> {
+		const { revision, baseBytes, baseSnapshot, incrementalMode, preparedSave } = session;
+		// During a write, continue from what the file will hold once it is done.
+		const previous = session.writing?.update?.updates ?? session.updates;
+		if (preparedSave?.revision === revision && preparedSave.previous === previous) return preparedSave;
+		if (incrementalMode === 'full-rewrite' || !baseSnapshot) {
+			const bytes = await this.serialize(session);
+			const saved = wholePdf(bytes.byteLength, await fingerprintPdfBytes(bytes));
+			return session.preparedSave = { revision, previous, saved, bytes: () => bytes };
+		}
+		const update = await createPdfUpdate(session.pdfDoc, baseSnapshot, baseBytes.byteLength, previous, incrementalMode);
+		const { tail } = update.updates;
+		return session.preparedSave = {
+			revision,
+			previous,
+			update,
+			saved: { baseLength: baseBytes.byteLength, baseFingerprint: session.contentFingerprint, tail },
+			bytes: () => joinBytes(baseBytes, tail),
+		};
+	}
+
+	/** The fingerprint of a saved PDF as one file. Hashing needs a full copy, so only do it on request. */
+	private fingerprintOf(session: PdfWorkingSession<File>, saved: SavedPdf, bytes?: Uint8Array): Promise<string> {
+		if (!saved.tail.byteLength) return Promise.resolve(saved.baseFingerprint);
+		let fingerprint = this.fingerprints.get(saved);
+		if (!fingerprint) {
+			fingerprint = fingerprintPdfBytes(bytes ?? joinBytes(session.baseBytes, saved.tail));
+			this.fingerprints.set(saved, fingerprint);
+		}
+		return fingerprint;
+	}
+
+	private serialize(session: PdfWorkingSession<File>): Promise<Uint8Array> {
+		return serializeSessionBytes(session.pdfDoc, session.baseBytes, session.baseSnapshot,
+			session.incrementalMode, session.basePrevStartXRef);
 	}
 
 	/** PDF.js renders a projection of the canonical document without session-owned
@@ -1197,8 +1293,7 @@ export class PdfSessionManager<File extends SessionFileLike> {
 				}
 				return { result: undefined, dirtyRefs };
 			});
-			return await serializeSessionBytes(session.pdfDoc, session.baseBytes, session.baseSnapshot,
-				session.incrementalMode, session.basePrevStartXRef);
+			return await this.serialize(session);
 		} finally {
 			withExplicitSnapshotTracking(session.pdfDoc, null, () => {
 				for (const putBack of restore) putBack();
@@ -1266,35 +1361,18 @@ export class PdfSessionManager<File extends SessionFileLike> {
 		let writePath = session.path;
 		this.adapter.onSaveStatusChanged?.(session.file, session.path);
 		try {
+			if (session.writing) await this.settleAppend(session, session.writing);
 			// Snapshot + serialize under the fast in-memory queue, then release it
 			// before touching disk so user edits never block on slow iCloud I/O.
 			const snapshot = await this.enqueueInMemory(session, async () => {
 				if (session.disposed || session.revision <= session.flushedRevision) return null;
-				const flushRevision = session.revision;
-				let bytes: Uint8Array;
-				let fingerprint: string;
-				if (session.cachedSerialized?.revision === flushRevision) {
-					bytes = session.cachedSerialized.bytes;
-					fingerprint = session.cachedSerialized.fingerprint ?? await fingerprintPdfBytes(bytes);
-					session.cachedSerialized.fingerprint = fingerprint;
-				} else {
-					bytes = await serializeSessionBytes(
-						session.pdfDoc,
-						session.baseBytes,
-						session.baseSnapshot,
-						session.incrementalMode,
-						session.basePrevStartXRef,
-					);
-					fingerprint = await fingerprintPdfBytes(bytes);
-					session.cachedSerialized = { revision: flushRevision, bytes, fingerprint };
-				}
+				const save = await this.prepareSave(session);
 				const canvasRevisions = new Map(session.canvasDirtyRevision);
 				const pagesToRefresh = [...canvasRevisions].filter(([page, revision]) =>
 					(session.pageVisualRevision.get(page) ?? 0) < revision).map(([page]) => page);
 				return {
-					flushRevision,
-					bytes,
-					fingerprint,
+					save,
+					flushRevision: save.revision,
 					pagesToRefresh,
 					canvasRevisions,
 					alreadyVisuallyRefreshed: pagesToRefresh.length === 0,
@@ -1307,16 +1385,33 @@ export class PdfSessionManager<File extends SessionFileLike> {
 			const getVisualBytes = () => visualBytes ??= this.enqueueInMemory(session, async () => {
 				if (session.disposed || session.revision !== snapshot.flushRevision) return undefined;
 				return session.pendingAddedRefs.size || session.standaloneRefs.size
-					? this.serializeView(session) : snapshot.bytes;
+					? this.serializeView(session) : save.bytes();
 			});
+			const { save } = snapshot;
+			const size = savedPdfLength(save.saved);
 			let writtenEpoch: number;
+			let checkedStat: string | undefined;
 			for (;;) {
 				const disk = await this.verifyDiskBeforeSave(session);
 				if (!disk) return;
 				writePath = disk.path;
+				// An update only fits behind the exact bytes it was made for.
+				let block = this.adapter.appendBinary && session.disk.baseFingerprint === session.contentFingerprint &&
+					session.disk.tail === save.previous.tail ? save.update?.block : undefined;
+				if (block && this.adapter.statFile) {
+					// Obsidian can be late to notice an outside change, above all after the app was in the background.
+					const live = await this.adapter.statFile(session.file);
+					const stat = live && `${live.mtime}:${live.size}`;
+					if (!live) block = undefined;
+					else if (stat !== checkedStat && (live.size !== disk.size || live.mtime !== disk.mtime)) {
+						checkedStat = stat ?? undefined;
+						session.diskCheckRequired = true;
+						continue;
+					}
+				}
 				try {
-					await this.adapter.writeBinary(session.file, snapshot.bytes, {
-						fingerprint: snapshot.fingerprint,
+					const context: PdfSessionWriteContext = {
+						saved: save.saved,
 						pagesToRefresh: snapshot.pagesToRefresh,
 						canvasRevisions: snapshot.canvasRevisions,
 						getVisualBytes,
@@ -1326,21 +1421,25 @@ export class PdfSessionManager<File extends SessionFileLike> {
 						isDiskStatCurrent: () => !session.disposed && !session.removed && session.path === disk.path &&
 							this.adapter.isFileCurrent(session.file, disk.path) && session.externalModifyEpoch === disk.epoch &&
 							session.file.stat.mtime === disk.mtime && session.file.stat.size === disk.size,
-						markOwnWriteStarted: (mtime) => { session.ownWriteStat = { mtime, size: snapshot.bytes.byteLength }; },
-					});
+						markOwnWriteStarted: (mtime) => { session.ownWriteStat = { mtime, size }; },
+					};
+					session.writing = save;
+					if (block) await this.adapter.appendBinary!(session.file, block, context);
+					else await this.adapter.writeBinary(session.file, save.bytes(), context);
 					writtenEpoch = disk.epoch;
 					break;
 				} catch (error) {
+					const mayHaveArrived = block && !(error instanceof PdfDiskChangedBeforeWriteError);
+					if (mayHaveArrived) session.diskCheckRequired = true;
+					else session.writing = null;
 					if (!(error instanceof PdfDiskChangedBeforeWriteError)) throw error;
 				}
 			}
 			if (session.disposed) return;
-			let savedStat = session.ownWriteStat ?? { mtime: session.file.stat.mtime, size: snapshot.bytes.byteLength };
+			let savedStat = session.ownWriteStat ?? { mtime: session.file.stat.mtime, size };
 			if (session.removed || session.path !== writePath || session.externalModifyEpoch !== writtenEpoch ||
 				session.file.stat.mtime !== savedStat.mtime || session.file.stat.size !== savedStat.size) {
-				const checked = await this.verifyDiskBeforeSave(session, {
-					size: snapshot.bytes.byteLength, fingerprint: snapshot.fingerprint,
-				});
+				const checked = await this.verifyDiskBeforeSave(session, save.saved);
 				if (!checked) return;
 				savedStat = checked;
 				writtenEpoch = checked.epoch;
@@ -1348,18 +1447,15 @@ export class PdfSessionManager<File extends SessionFileLike> {
 
 			const completedAt = Date.now();
 			session.lastOwnWriteCompletedAt = completedAt;
-			session.lastDiskFingerprint = snapshot.fingerprint;
-			session.lastDiskByteLength = snapshot.bytes.byteLength;
+			this.recordSave(session, save);
 			this.pruneRecentOwnWriteSizes(session, completedAt);
-			session.recentOwnWriteByteLengths.set(snapshot.bytes.byteLength, completedAt);
+			session.recentOwnWriteByteLengths.set(size, completedAt);
 			session.openedStat = savedStat;
 			session.diskCheckRequired = session.externalModifyEpoch !== writtenEpoch ||
 				session.file.stat.mtime !== session.openedStat.mtime || session.file.stat.size !== session.openedStat.size;
 			session.flushedRevision = Math.max(session.flushedRevision, snapshot.flushRevision);
-			session.acceptedCleanFingerprints.add(snapshot.fingerprint);
-			if (session.cachedSerialized?.revision === snapshot.flushRevision) {
-				session.cachedSerialized = null;
-			}
+			session.acceptedSave = save.saved;
+			if (session.preparedSave === save) session.preparedSave = null;
 
 			if (!session.disposed && session.revision === snapshot.flushRevision) {
 				this.markPagesVisuallyRefreshed(session, snapshot.pagesToRefresh, snapshot.flushRevision);
@@ -1387,11 +1483,36 @@ export class PdfSessionManager<File extends SessionFileLike> {
 		}
 	}
 
+	private recordSave(session: PdfWorkingSession<File>, save: PreparedSave): void {
+		session.writing = null;
+		session.disk = save.saved;
+		if (save.update) session.updates = save.update.updates;
+	}
+
+	/** A failed append may still have reached the disk, in part or in full. Find out what
+	 * arrived, so that the next save neither repeats it nor adds behind a broken piece. */
+	private async settleAppend(session: PdfWorkingSession<File>, save: PreparedSave): Promise<void> {
+		const { disk } = session;
+		const block = save.update!.block;
+		const bytes = await this.adapter.readBinary(session.file);
+		const arrived = bytes.slice(savedPdfLength(disk));
+		if (sameBytes(arrived, block)) {
+			this.recordSave(session, save);
+			return;
+		}
+		session.writing = null;
+		// Behind an unfinished piece nothing can be added, so the next save writes the whole PDF.
+		// Anything else on disk is not ours and is handled as an outside change.
+		if (arrived.byteLength && sameBytes(arrived, block.subarray(0, arrived.byteLength))) {
+			session.disk = { ...disk, tail: joinBytes(disk.tail, arrived) };
+		}
+	}
+
 	/** Compare stable bytes before writing. Delayed iCloud events can change the
 	 * metadata without changing the PDF, so retry an invalidated read. */
 	private async verifyDiskBeforeSave(
 		session: PdfWorkingSession<File>,
-		written?: { size: number; fingerprint: string },
+		written?: SavedPdf,
 	): Promise<{
 		path: string; epoch: number; mtime: number; size: number;
 	} | null> {
@@ -1402,12 +1523,10 @@ export class PdfSessionManager<File extends SessionFileLike> {
 			}
 			const { mtime, size } = file.stat;
 			let matches = !written && !session.diskCheckRequired && Number.isFinite(mtime) &&
-				mtime === session.openedStat.mtime && size === session.lastDiskByteLength && size === session.openedStat.size;
+				mtime === session.openedStat.mtime && size === savedPdfLength(session.disk) && size === session.openedStat.size;
 			if (!matches) {
 				try {
-					const bytes = await this.adapter.readBinary(file);
-					matches = bytes.byteLength === (written?.size ?? session.lastDiskByteLength) &&
-						await fingerprintPdfBytes(bytes) === (written?.fingerprint ?? session.lastDiskFingerprint);
+					matches = await matchesSavedPdf(written ?? session.disk, await this.adapter.readBinary(file));
 				} catch (error) {
 					if (session.removed || session.path !== path || session.externalModifyEpoch !== epoch ||
 						!this.adapter.isFileCurrent(file, path)) continue;
@@ -1428,10 +1547,7 @@ export class PdfSessionManager<File extends SessionFileLike> {
 			if (!session.disposed && this.adapter.writeConflictCopy) {
 				let recovery: string;
 				try {
-					const bytes = session.cachedSerialized?.revision === session.revision ? session.cachedSerialized.bytes :
-						await serializeSessionBytes(session.pdfDoc, session.baseBytes, session.baseSnapshot,
-							session.incrementalMode, session.basePrevStartXRef);
-					recovery = await this.adapter.writeConflictCopy(session.file, bytes);
+					recovery = await this.adapter.writeConflictCopy(session.file, (await this.prepareSave(session)).bytes());
 				} catch (error) {
 					throw new Error(`${reason} The recovery copy could not be saved. Local edits are still queued. ${String(error)}`);
 				}
@@ -1463,7 +1579,7 @@ export class PdfSessionManager<File extends SessionFileLike> {
 			session.disposed = true;
 			this.clearSessionTimers(session);
 			session.pendingAddedRefs.clear();
-			session.cachedSerialized = null;
+			session.preparedSave = null;
 			this.sessions.delete(path);
 		}
 		this.suspended.delete(path);
@@ -1475,7 +1591,7 @@ export class PdfSessionManager<File extends SessionFileLike> {
 	private suspendSession(session: PdfWorkingSession<File>): void {
 		const context = PDFContext.create();
 		this.suspended.set(session.path, {
-			file: session.file, path: session.path, lastDiskFingerprint: session.lastDiskFingerprint,
+			file: session.file, path: session.path, disk: session.disk,
 			openedStat: session.openedStat, revision: session.revision, sessionFingerprint: session.sessionFingerprint,
 			externalModifyEpoch: session.externalModifyEpoch, externalVerifyInFlight: false,
 			pendingAddedRefs: session.pendingAddedRefs, overlayPages: session.overlayPages, standaloneRefs: session.standaloneRefs,
