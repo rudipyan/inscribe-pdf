@@ -22,7 +22,7 @@ export interface IconPopup {
 	reposition(): void;
 	/** Candidate chooser remains open while the visual viewport moves. */
 	preserveOnScroll?: boolean;
-	/** macOS may take the window focus for a moment while Dictation starts. */
+	/** Stays open when the window loses the focus: unsaved text, or Dictation is starting. */
 	readonly preserveOnBlur?: boolean;
 	hide(): void;
 }
@@ -389,7 +389,9 @@ export function showNoteEditorPopup(
 		el,
 		reposition: () => positioning.schedule(),
 		preserveOnScroll: true,
-		get preserveOnBlur() { return Boolean(dictation?.active) || (Platform.isIosApp && doc.activeElement === input); },
+		get preserveOnBlur() {
+			return input.value !== options.initial || Boolean(dictation?.active) || (Platform.isIosApp && doc.activeElement === input);
+		},
 		hide() {
 			if (closed) return;
 			closed = true;

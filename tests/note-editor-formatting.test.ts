@@ -317,6 +317,16 @@ describe('note editor formatting controls', () => {
 	});
 });
 
+it('keeps a half-written note open when the window loses the focus, and only that', () => {
+	const f = openEditor('first thought');
+	expect(f.popup.preserveOnBlur).toBe(false);
+	f.input.value = 'first thought, continued';
+	expect(f.popup.preserveOnBlur).toBe(true);
+	f.input.value = 'first thought';
+	expect(f.popup.preserveOnBlur).toBe(false);
+	f.popup.hide();
+});
+
 describe('note dictation', () => {
 	/** Records the actions instead of sending them: a test must never switch on the microphone. */
 	function editor(platform: { isMacOS: boolean; isIosApp?: boolean }, initial = 'before after') {

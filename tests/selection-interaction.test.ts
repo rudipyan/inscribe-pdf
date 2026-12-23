@@ -63,6 +63,15 @@ describe('desktop selection picker timing', () => {
 		await vi.advanceTimersByTimeAsync(1);
 		expect(plugin.updateSelectionMenu).toHaveBeenCalledOnce();
 	});
+	it('closes a popup when the window loses the focus, unless it asks to stay', async () => {
+		const { plugin, fire, win } = await setup();
+		plugin.activePopup = { preserveOnBlur: true };
+		fire('blur', {}, win);
+		expect(plugin.hideActiveMenu).not.toHaveBeenCalled();
+		plugin.activePopup = { preserveOnBlur: false };
+		fire('blur', {}, win);
+		expect(plugin.hideActiveMenu).toHaveBeenCalledOnce();
+	});
 	it('opens the annotation actions from both normal clicks and the explicit remove command', async () => {
 		const { plugin } = await setup();
 		const click = { captured: true };
