@@ -4,6 +4,8 @@ import { renderNoteMarkdown } from './note-markdown';
 
 export interface NoteFormattingControls {
 	buttons: HTMLButtonElement[];
+	/** Leaves the preview, with the caret where it was. */
+	showEditor(): void;
 	setDisabled(disabled: boolean): void;
 }
 
@@ -61,9 +63,9 @@ export function createNoteFormattingControls(
 	};
 	for (const { button, action } of actions) button.addEventListener('click', () => applyFormatting(action));
 
-	previewButton.addEventListener('click', () => {
-		if (input.disabled || options.isComposing()) return;
-		previewing = !previewing;
+	const setPreviewing = (next: boolean) => {
+		if (previewing === next) return;
+		previewing = next;
 		if (previewing) {
 			selection = { start: input.selectionStart, end: input.selectionEnd };
 			renderNoteMarkdown(preview, input.value);
@@ -89,6 +91,9 @@ export function createNoteFormattingControls(
 		}
 		syncDisabled();
 		options.reposition();
+	};
+	previewButton.addEventListener('click', () => {
+		if (!input.disabled && !options.isComposing()) setPreviewing(!previewing);
 	});
 
 	input.addEventListener('keydown', (event) => {
@@ -103,6 +108,7 @@ export function createNoteFormattingControls(
 
 	return {
 		buttons,
+		showEditor: () => setPreviewing(false),
 		setDisabled(disabled) {
 			controlsDisabled = disabled;
 			syncDisabled();

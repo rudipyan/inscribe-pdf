@@ -137,8 +137,7 @@ class FakeDocument extends EventTarget {
 }
 
 class FakeWindow extends EventTarget {
-	SpeechRecognition?: new () => FakeSpeechRecognition;
-	webkitSpeechRecognition?: new () => FakeSpeechRecognition;
+	electron?: { remote: { Menu: { sendActionToFirstResponder(action: string): void } } };
 	innerWidth = 900;
 	innerHeight = 700;
 	requestAnimationFrame = vi.fn(() => 1);
@@ -157,19 +156,6 @@ class FakeWindow extends EventTarget {
 		for (const callback of callbacks) callback();
 	}
 	getSelection = () => ({ isCollapsed: true });
-}
-
-class FakeSpeechRecognition extends EventTarget {
-	start = vi.fn();
-	stop = vi.fn();
-	abort = vi.fn();
-	result(resultIndex: number, ...items: Array<[transcript: string, isFinal: boolean]>) {
-		const results = items.map(([transcript, isFinal]) => Object.assign([{ transcript }], { isFinal }));
-		this.dispatchEvent(Object.assign(new Event('result'), { resultIndex, results }));
-	}
-	fail(error: string) {
-		this.dispatchEvent(Object.assign(new Event('error'), { error }));
-	}
 }
 
 function descendants(element: FakeElement): FakeElement[] {
@@ -197,18 +183,6 @@ function openEditor(initial: string, onSave: (note: string) => Promise<boolean |
 }
 
 afterEach(() => vi.clearAllMocks());
-
-it('leaves voice input to the system keyboard on iPad', () => {
-	Object.assign(Platform, { isIosApp: true });
-	try {
-		const editor = openEditor('Initial note');
-		expect(editor.button('Dictate note')).toBeUndefined();
-		expect(editor.input.value).toBe('Initial note');
-		editor.popup.hide();
-	} finally {
-		Object.assign(Platform, { isIosApp: false });
-	}
-});
 
 describe('note editor formatting controls', () => {
 	it('formats the selected text with toolbar buttons and Cmd/Ctrl shortcuts, preserving Unicode and caret', () => {
@@ -344,100 +318,105 @@ describe('note editor formatting controls', () => {
 });
 
 describe('note dictation', () => {
-	function dictationEditor(initial = 'before draft after', onSave = vi.fn(async () => undefined)) {
+	/** Records the actions instead of sending them: a test must never switch on the microphone. */
+	function editor(platform: { isMacOS: boolean; isIosApp?: boolean }, initial = 'before after') {
+		Object.assign(Platform, platform);
 		const doc = new FakeDocument();
-		const recognition = new FakeSpeechRecognition();
-		doc.defaultView.webkitSpeechRecognition = class extends FakeSpeechRecognition { constructor() { super(); return recognition; } };
+		const actions: string[] = [];
+		if (!platform.isIosApp) doc.defaultView.electron = { remote: { Menu: { sendActionToFirstResponder: (action) => { actions.push(action); } } } };
+		const onSave = vi.fn(async () => undefined);
 		const f = openEditor(initial, onSave, doc);
-		const mic = f.button('Dictate note');
-		const status = f.nodes.find((node) => node.getAttribute('role') === 'status')!;
-		return { ...f, mic, status, recognition, onSave };
+		return { ...f, actions, onSave, mic: f.button('Dictate note (Esc to stop)') };
 	}
+	afterEach(() => { Object.assign(Platform, { isMacOS: false, isIosApp: false }); });
 
-	it('asks before starting, inserts each final result at the selection and leaves the draft unsaved', () => {
-		const f = dictationEditor();
-		f.input.setSelectionRange(7, 12);
+	it('starts macOS Dictation at the caret and leaves the draft alone', () => {
+		const f = editor({ isMacOS: true });
+		f.input.setSelectionRange(7, 7);
+		const press = new Event('mousedown', { cancelable: true });
+		f.mic.dispatchEvent(press);
+		expect(press.defaultPrevented).toBe(true);
+		// Reached with Tab instead, the button has the focus and must hand it back.
+		f.mic.focus();
+		f.mic.click();
+		expect(f.doc.activeElement).toBe(f.input);
+		f.doc.defaultView.runTimers();
+		expect(f.actions).toEqual(['startDictation:']);
+		expect([f.input.value, f.input.selectionStart, f.input.selectionEnd]).toEqual(['before after', 7, 7]);
+		expect(f.onSave).not.toHaveBeenCalled();
+		f.popup.hide();
+	});
+
+	it('returns from the preview to the text first', () => {
+		const f = editor({ isMacOS: true });
+		f.button('Preview note').click();
+		expect(f.input.classList.contains('is-preview-hidden')).toBe(true);
+		f.mic.click();
+		f.doc.defaultView.runTimers();
+		expect(f.input.classList.contains('is-preview-hidden')).toBe(false);
+		expect(f.button('Preview note').getAttribute('aria-pressed')).toBe('false');
+		expect(f.doc.activeElement).toBe(f.input);
+		expect(f.actions).toEqual(['startDictation:']);
+		f.popup.hide();
+	});
+
+	it('keeps the note open if macOS takes the focus while Dictation starts', () => {
+		const f = editor({ isMacOS: true });
 		expect(f.popup.preserveOnBlur).toBe(false);
-		expect(f.recognition.start).not.toHaveBeenCalled();
 		f.mic.click();
-		expect(f.status.textContent).toContain('process audio online');
-		expect(f.recognition.start).not.toHaveBeenCalled();
-		f.mic.click();
-		expect(f.recognition.start).toHaveBeenCalledOnce();
 		expect(f.popup.preserveOnBlur).toBe(true);
-		f.recognition.dispatchEvent(new Event('start'));
-		expect(f.mic.getAttribute('aria-pressed')).toBe('true');
-		f.recognition.result(0, ['interim', false]);
-		expect(f.input.value).toBe('before draft after');
-		f.recognition.result(0, ['new idea', true]);
+		f.popup.hide();
+	});
+
+	// macOS has one switch for on and off: "stopDictation:" does exactly what "startDictation:" does.
+	// Sent when Dictation is already off, it turns the microphone on. Only a press on the button may use it.
+	it('leaves ending Dictation on Escape to macOS and discards the note only on the next Escape', () => {
+		const f = editor({ isMacOS: true });
 		f.mic.click();
-		expect(f.recognition.stop).toHaveBeenCalledOnce();
-		f.recognition.result(1, ['new idea', true], ['today', true]);
-		f.recognition.dispatchEvent(new Event('end'));
-		expect(f.input.value).toBe('before new idea today after');
-		expect([f.input.selectionStart, f.input.selectionEnd]).toEqual([21, 21]);
-		expect(f.nodes.find((node) => node.className === 'study-pdf-note-word-count')?.textContent).toMatch(/^5 \/ /);
-		expect(f.mic.getAttribute('aria-pressed')).toBe('false');
+		f.doc.defaultView.runTimers();
+		f.card.dispatchEvent(keyEvent('Escape'));
+		expect(f.onCancel).not.toHaveBeenCalled();
 		expect(f.popup.preserveOnBlur).toBe(false);
-		expect(f.onSave).not.toHaveBeenCalled();
+		f.card.dispatchEvent(keyEvent('Escape'));
+		expect(f.onCancel).toHaveBeenCalledOnce();
+		f.popup.hide();
+		expect(f.actions).toEqual(['startDictation:']);
+	});
+
+	it('counts an Escape pressed while words are still coming in as the one that ends Dictation', () => {
+		const f = editor({ isMacOS: true });
+		f.mic.click();
+		f.input.dispatchEvent(new Event('compositionstart'));
+		f.card.dispatchEvent(keyEvent('Escape', { isComposing: true, keyCode: 229 }));
+		f.input.dispatchEvent(new Event('compositionend'));
+		expect(f.onCancel).not.toHaveBeenCalled();
+		f.card.dispatchEvent(keyEvent('Escape'));
+		expect(f.onCancel).toHaveBeenCalledOnce();
 		f.popup.hide();
 	});
 
-	it('aborts on close and rejects late results without altering the draft', () => {
-		const f = dictationEditor();
-		f.mic.click();
-		f.mic.click();
-		f.popup.hide();
-		f.recognition.result(0, ['late result', true]);
-		expect(f.recognition.abort).toHaveBeenCalledOnce();
-		expect(f.input.value).toBe('before draft after');
-		expect(f.onSave).not.toHaveBeenCalled();
-	});
+	it('never touches the switch when the note closes', () => {
+		const used = editor({ isMacOS: true });
+		used.mic.click();
+		used.doc.defaultView.runTimers();
+		used.popup.hide();
+		expect(used.actions).toEqual(['startDictation:']);
 
-	it('aborts before saving so late dictation cannot change the saved draft', () => {
-		const f = dictationEditor('original draft');
-		f.mic.click();
-		f.mic.click();
-		f.button('Save note').click();
-		f.recognition.result(0, ['late result', true]);
-		expect(f.recognition.abort).toHaveBeenCalledOnce();
-		expect(f.onSave).toHaveBeenCalledExactlyOnceWith('original draft');
-		expect(f.input.value).toBe('original draft');
-		f.popup.hide();
-	});
-
-	it('offers keyboard Dictation when built-in recognition is unavailable', () => {
-		const f = openEditor('draft');
-		f.button('Dictate note').click();
-		expect(f.nodes.find((node) => node.getAttribute('role') === 'status')?.textContent).toContain('keyboard Dictation');
-		expect(f.input.value).toBe('draft');
-		f.popup.hide();
-	});
-
-	it('offers keyboard Dictation if the app stops recognition without a transcript', () => {
-		const f = dictationEditor();
-		f.mic.click();
-		f.mic.click();
-		f.recognition.dispatchEvent(new Event('end'));
-		expect(f.status.textContent).toContain('No speech was transcribed');
-		expect(f.status.textContent).toContain('keyboard Dictation');
-		f.popup.hide();
+		const closedAtOnce = editor({ isMacOS: true });
+		closedAtOnce.mic.click();
+		closedAtOnce.popup.hide();
+		closedAtOnce.doc.defaultView.runTimers();
+		expect(closedAtOnce.actions).toEqual([]);
 	});
 
 	it.each([
-		['not-allowed', 'Microphone access was denied'],
-		['network', 'Speech recognition service is unavailable'],
-	])('reports %s and leaves the draft editable with keyboard Dictation as a fallback', (error, message) => {
-		const f = dictationEditor();
-		f.mic.click();
-		f.mic.click();
-		f.recognition.fail(error);
-		f.recognition.dispatchEvent(new Event('end'));
-		expect(f.status.textContent).toContain(message);
-		expect(f.status.textContent).toContain('keyboard Dictation');
-		expect(f.mic.getAttribute('aria-pressed')).toBe('false');
-		expect(f.button('Bold').disabled).toBe(false);
-		expect(f.input.value).toBe('before draft after');
+		['Windows and Linux', { isMacOS: false }],
+		// Obsidian reports iPads as macOS, too. Their keyboard has its own microphone.
+		['iPad', { isMacOS: true, isIosApp: true }],
+	])('shows no microphone on %s, where the app cannot start Dictation', (_name, platform) => {
+		const f = editor(platform);
+		expect(f.nodes.filter((node) => /dictat/i.test(node.getAttribute('aria-label') ?? ''))).toEqual([]);
+		expect(f.input.value).toBe('before after');
 		f.popup.hide();
 	});
 });

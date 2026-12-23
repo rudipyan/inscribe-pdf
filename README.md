@@ -88,7 +88,8 @@ side.
   then scrolls internally at the screen limit. New notes have a 500-word save
   limit with a visible counter; existing longer notes are never truncated and
   may be edited without exceeding their original word count. Moving the card
-  does not move the annotation or write to the PDF.
+  does not move the annotation or write to the PDF. On a Mac, the microphone
+  starts macOS Dictation at the caret; Escape stops it and keeps the note open.
 - **Backspace**: click a text or area annotation, then press unmodified Backspace to remove that exact annotation while its actions popup is open. Typing in a note, editor, page input, search field, or modal retains normal Backspace behavior. Ambiguous overlapping-annotation choosers do not pick a deletion target automatically. Removal uses the usual Undo history.
 - **Remove**: click an annotation and choose the white circle with a red slash
   beside its colors. This deletes that exact annotation, including its comment.

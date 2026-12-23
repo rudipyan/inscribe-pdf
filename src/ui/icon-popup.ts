@@ -7,7 +7,7 @@ import { Platform, Scope, setIcon, setTooltip, type App } from 'obsidian';
 import { popupMaxSize } from '../palette-editor';
 import { bindPopupDragging } from './popup-drag';
 import { bindAutoNoteSize, countNoteWords, NOTE_WORD_LIMIT } from './note-editor-size';
-import { bindNoteDictation } from './note-dictation';
+import { createMacDictation } from './note-dictation';
 import { createNoteFormattingControls } from './note-formatting-controls';
 
 let nextNoteCounterId = 0;
@@ -22,7 +22,7 @@ export interface IconPopup {
 	reposition(): void;
 	/** Candidate chooser remains open while the visual viewport moves. */
 	preserveOnScroll?: boolean;
-	/** A host microphone permission prompt may temporarily take window focus. */
+	/** macOS may take the window focus for a moment while Dictation starts. */
 	readonly preserveOnBlur?: boolean;
 	hide(): void;
 }
@@ -215,7 +215,6 @@ export function showNoteEditorPopup(
 	el.tabIndex = -1;
 	let closed = false;
 	let composing = false;
-	let dictating = false;
 	let pending = false;
 	let savedCloseTimer = 0;
 
@@ -266,31 +265,22 @@ export function showNoteEditorPopup(
 		if (onClick) btnEl.addEventListener('click', onClick);
 		return btnEl;
 	};
-	const micButton = Platform.isIosApp ? null : makeButton('mic', 'Dictate note');
+	const dictation = createMacDictation(doc.defaultView);
+	const micButton = dictation && makeButton('mic', 'Dictate note (Esc to stop)', () => {
+		formatControls.showEditor();
+		input.focus();
+		dictation.toggle();
+	});
 	micButton?.classList.add('study-pdf-note-format-button');
+	micButton?.addEventListener('mousedown', (event) => event.preventDefault());
 	const saveButton = makeButton('check', 'Save note', () => { void submit(); });
-	const cancel = () => {
-		dictation?.abort();
-		options.onCancel();
-	};
-	const cancelButton = makeButton('x', 'Cancel', cancel);
-	const dictationStatus = el.createDiv({ cls: 'study-pdf-popup-note study-pdf-note-footer' });
-	dictationStatus.setAttribute('role', 'status');
-	dictationStatus.hidden = true;
+	const cancelButton = makeButton('x', 'Cancel', options.onCancel);
 	const syncEditingControls = () => {
 		const state = status.getAttribute('data-state');
 		const disabled = composing || state === 'pending' || state === 'saved';
 		if (micButton) micButton.disabled = disabled;
-		formatControls.setDisabled(disabled || dictating);
+		formatControls.setDisabled(disabled);
 	};
-	const dictation = micButton && bindNoteDictation(input, micButton, dictationStatus, {
-		canDictate: () => preview.hidden && !micButton.disabled,
-		onActiveChange(active) {
-			dictating = active;
-			syncEditingControls();
-		},
-		reposition: () => repositionPopup(),
-	});
 	const updateWordCount = () => {
 		const count = countNoteWords(input.value);
 		counter.setText(`${count} / ${wordLimit}`);
@@ -308,7 +298,6 @@ export function showNoteEditorPopup(
 	};
 	const submit = async () => {
 		if (pending || closed || status.getAttribute('data-state') === 'saved' || countNoteWords(input.value) > wordLimit) return;
-		dictation?.abort();
 		pending = true;
 		updateStatus('pending');
 		try {
@@ -333,7 +322,6 @@ export function showNoteEditorPopup(
 
 	input.addEventListener('compositionstart', () => {
 		composing = true;
-		dictation?.abort();
 		syncEditingControls();
 	});
 	input.addEventListener('compositionend', () => {
@@ -357,9 +345,16 @@ export function showNoteEditorPopup(
 		}
 	});
 	const onKeyDown = (evt: KeyboardEvent) => {
-		if (evt.key !== 'Escape' || evt.isComposing || composing || evt.keyCode === 229 || pending) return;
+		if (evt.key !== 'Escape' || pending) return;
+		// macOS ends Dictation on Escape; that press must not discard the note as well.
+		if (dictation?.active) {
+			evt.preventDefault();
+			dictation.release();
+			return;
+		}
+		if (evt.isComposing || composing || evt.keyCode === 229) return;
 		evt.preventDefault();
-		cancel();
+		options.onCancel();
 	};
 	el.addEventListener('keydown', onKeyDown);
 
@@ -394,11 +389,11 @@ export function showNoteEditorPopup(
 		el,
 		reposition: () => positioning.schedule(),
 		preserveOnScroll: true,
-		get preserveOnBlur() { return dictating || (Platform.isIosApp && doc.activeElement === input); },
+		get preserveOnBlur() { return Boolean(dictation?.active) || (Platform.isIosApp && doc.activeElement === input); },
 		hide() {
 			if (closed) return;
 			closed = true;
-			dictation?.dispose();
+			dictation?.release();
 			if (savedCloseTimer) doc.defaultView?.clearTimeout(savedCloseTimer);
 			stopAutoSize();
 			stopDragging();
