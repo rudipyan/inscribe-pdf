@@ -84,11 +84,13 @@ export function showHighlightEndpoints(
 		let drag: { id: number; x: number; y: number } | null = null;
 		const previews: HTMLElement[] = [];
 		const clearPreview = () => { for (const element of previews.splice(0)) element.remove(); };
+		/** What the preview shows, and what is saved when the drag ends off the text. */
+		let shown: { point: Point; range: Range } | null = null;
 		const resolve = (evt: PointerEvent, allowLayerScan = false) => {
 			if (!drag || view.getPageElement(page) !== layer || !layer.isConnected || !layer.contains(fixed.node)) return null;
 			const point = { x: edge.x + evt.clientX - drag.x, y: edge.y + evt.clientY - drag.y };
 			const focus = boundaryAt(layer, point, allowLayerScan);
-			if (!focus) return null;
+			if (!focus) return shown;
 			const range = doc.createRange();
 			const [start, end] = index ? [fixed, focus] : [focus, fixed];
 			range.setStart(start.node, start.offset);
@@ -109,7 +111,8 @@ export function showHighlightEndpoints(
 			if (!latest || !popup.isConnected) return;
 			const result = resolve(latest);
 			latest = null;
-			if (!result) return;
+			if (!result || result === shown) return;
+			shown = result;
 			const rects = Array.from(result.range.getClientRects()).filter(rect => rect.width && rect.height);
 			position(result.point);
 			for (const [i, rect] of rects.entries()) {
@@ -129,6 +132,7 @@ export function showHighlightEndpoints(
 		const reset = () => {
 			drag = null;
 			latest = null;
+			shown = null;
 			if (frame) win.cancelAnimationFrame(frame);
 			frame = 0;
 			clearPreview();

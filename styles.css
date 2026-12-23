@@ -203,6 +203,9 @@
 	min-height: 0;
 	overflow: auto;
 	overscroll-behavior: contain;
+	/* The drag handles are children of the menu; this keeps them behind it. */
+	background: var(--background-primary);
+	border-radius: inherit;
 }
 
 .study-pdf-candidate {
@@ -1357,11 +1360,17 @@ body.theme-dark :is(
 	transform: translate(-50%, -50%);
 	width: 24px;
 	height: 26px;
-	z-index: 2;
+	z-index: -1;
 	cursor: ew-resize;
 	touch-action: none;
 	user-select: none;
 }
+/* Safari paints what lies outside a scrolling box only as far as the box's shadow, which hid the
+ * far handle and most of the drag preview. The list inside the menu still scrolls. */
+.study-pdf-candidate-modal:has(.study-pdf-highlight-endpoint) {
+	overflow: visible !important;
+}
+
 .study-pdf-highlight-endpoint::after {
 	content: '';
 	position: absolute;
@@ -1372,6 +1381,7 @@ body.theme-dark :is(
 }
 .study-pdf-endpoint-preview {
 	position: fixed;
+	z-index: -1;
 	pointer-events: none;
 	background: var(--text-selection);
 }
