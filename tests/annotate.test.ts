@@ -5,6 +5,7 @@ import { PDFDocument, PDFName, PDFArray, PDFDict, PDFNumber, PDFRawStream, PDFSt
 import {
 	addHighlightAnnotations,
 	buildHighlightIndex,
+	findHighlightInIndexById,
 	findHighlightsInIndexAtPoint,
 	getStoredQuotes,
 	removeHighlightForTarget,
@@ -872,6 +873,32 @@ describe('buildHighlightIndex / findHighlightsInIndexAtPoint', () => {
 			note: 'hello',
 		});
 		await expectAgreementAcrossGrid(withNote.bytes);
+	});
+
+	it('counts the gap between two highlighted lines as part of the highlight', async () => {
+		const quadPoints = [10, 220, 100, 220, 10, 210, 100, 210, 10, 206, 100, 206, 10, 196, 100, 196];
+		const bytes = await addHighlightAnnotation(await makeFixturePdfBytes(), {
+			pageIndex: 0, quadPoints, box: { left: 10, right: 100, top: 220, bottom: 196 }, color: YELLOW,
+		});
+		const index = await buildHighlightIndex(bytes);
+		const [highlight] = findHighlightsInIndexAtPoint(index, 0, { x: 50, y: 215 });
+		const { objectNumber, generationNumber } = highlight!.target!;
+
+		expect(findHighlightsInIndexAtPoint(index, 0, { x: 50, y: 208 })).toHaveLength(1);
+		expect(findHighlightInIndexById(index, 0, `${objectNumber}R${generationNumber || ''}`, { x: 50, y: 208 })).not.toBeNull();
+		expect(findHighlightsInIndexAtPoint(index, 0, { x: 50, y: 188 })).toEqual([]);
+	});
+
+	it('prefers the highlight under the pointer to one that is only close by', async () => {
+		const line = (top: number) => ({
+			pageIndex: 0, quadPoints: [10, top, 100, top, 10, top - 10, 100, top - 10],
+			box: { left: 10, right: 100, top, bottom: top - 10 },
+		});
+		const first = await addHighlightAnnotation(await makeFixturePdfBytes(), { ...line(220), color: YELLOW });
+		const bytes = await addHighlightAnnotation(first, { ...line(208), color: { r: 0, g: 1, b: 0 } });
+
+		const found = findHighlightsInIndexAtPoint(await buildHighlightIndex(bytes), 0, { x: 50, y: 211 });
+		expect(found).toMatchObject([{ currentColor: YELLOW }]);
 	});
 
 	it('returns null for a page with no highlights, like inspectHighlightAtPoint', async () => {

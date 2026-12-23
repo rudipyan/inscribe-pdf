@@ -79,14 +79,15 @@ function annotationPopup(candidates: CandidateChoice[] = [candidate]) {
 	return { doc, popup, el, nodes: descendants(el), actions };
 }
 describe('compact annotation actions', () => {
-	it('exposes icon-only note and copy actions, colors, and a remove circle without a text preview', () => {
+	it('exposes icon-only note, copy and copy-with-link actions, colors, and a remove circle without a text preview', () => {
 		const f = annotationPopup();
 		expect(f.nodes.some(node => ['details', 'summary'].includes(node.tag))).toBe(false);
 		const buttons = f.nodes.filter(node => node.tag === 'button');
-		expect(buttons).toHaveLength(5);
+		expect(buttons).toHaveLength(6);
 		expect(buttons.map(node => node.getAttribute('aria-label'))).toEqual([
 			'Add note for highlight 1 of 1, page 1: “Quoted passage must not appear in this popup”',
 			'Copy highlighted text for highlight 1 of 1, page 1: “Quoted passage must not appear in this popup”',
+			'Copy with page link for highlight 1 of 1, page 1: “Quoted passage must not appear in this popup”',
 			'Change highlight 1 of 1, page 1: “Quoted passage must not appear in this popup” to Custom blue, default color',
 			'Change highlight 1 of 1, page 1: “Quoted passage must not appear in this popup” to Yellow, current color',
 			'Remove annotation (highlight 1 of 1, page 1: “Quoted passage must not appear in this popup”)',
@@ -116,6 +117,14 @@ describe('compact annotation actions', () => {
 		edit.click();
 		expect(f.actions.onEditNote).toHaveBeenCalledExactlyOnceWith(withNote);
 		expect(f.nodes.some(node => node.options.text === withNote.note)).toBe(false);
+		f.popup.hide();
+	});
+	it('copies with the page link in one click, except where there is no text to quote', () => {
+		const f = annotationPopup([candidate, { ...candidate, regionBox: { left: 0, right: 1, bottom: 0, top: 1 } }]);
+		const links = f.nodes.filter(node => node.options.cls === 'study-pdf-candidate-link');
+		expect(links).toHaveLength(1);
+		links[0]!.click();
+		expect(f.actions.onCopy).toHaveBeenCalledExactlyOnceWith(candidate, true);
 		f.popup.hide();
 	});
 	it('copies only the exact annotation selected by its accessible action', () => {

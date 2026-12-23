@@ -1,4 +1,5 @@
 import { showHighlightEndpoints } from './ui/highlight-endpoints';
+import { highlightMenuAnchor, highlightScreenBounds } from './ui/highlight-menu-anchor';
 import { Component, FileView, Menu, Notice, Platform, Plugin, TFile, type DataWriteOptions } from 'obsidian';
 import {
 	getActivePdfView,
@@ -3246,7 +3247,8 @@ export default class PdfHighlighterPlugin extends Plugin {
 			// A delayed index build must not move an earlier press onto a later pane
 			// or location. The captured file and view stay attached to this chooser.
 			const doc = pdfView.containerEl.ownerDocument;
-			const position = { x: click.clientX, y: click.clientY + 8, aboveY: click.clientY - 8 };
+			const position = highlightMenuAnchor({ x: click.clientX, y: click.clientY }, highlightScreenBounds(
+				pdfView, resolved.pageIndex, infos.flatMap((info) => info.regionBox ? [info.regionBox] : info.quoteRects ?? [])));
 			const candidates: CandidateChoice[] = infos.map((info) => ({ ...info, pageIndex: resolved.pageIndex }));
 			if (editNote) {
 				const selection = this.getOwnedNativeSelection(pdfView);

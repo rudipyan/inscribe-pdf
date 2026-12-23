@@ -80,6 +80,13 @@ export function showColorPaletteModal(
 		setIcon(copy, 'copy');
 		if (canCopySource) {
 			bindHighlightCopyPress(copy, (withSource) => actions.onCopy(candidate, withSource));
+			// Holding is easy to miss with a mouse. Touch screens keep only the hold, so the menu stays small.
+			const link = textActions.createEl('button', { cls: 'study-pdf-candidate-link' });
+			link.type = 'button';
+			link.setAttribute('aria-label', `Copy with page link for ${candidateLabel}`);
+			setTooltip(link, 'Copy with page link');
+			setIcon(link, 'link');
+			link.addEventListener('click', () => actions.onCopy(candidate, true));
 		} else {
 			copy.addEventListener('click', () => { if (canCopy) actions.onCopy(candidate); });
 		}

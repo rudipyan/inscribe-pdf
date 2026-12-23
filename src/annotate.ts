@@ -1635,6 +1635,24 @@ function pointInPolygon(point: PdfPoint, polygon: QuadPolygon): boolean {
 	return inside;
 }
 
+/** A click this many points outside a highlight still counts as on it, so the
+ * gap between two highlighted lines is not a dead zone. */
+const HIGHLIGHT_CLICK_SLOP = 3;
+
+function distanceToPolygon(point: PdfPoint, polygon: QuadPolygon): number {
+	if (pointInPolygon(point, polygon)) return 0;
+	const points = polygon.points;
+	let nearest = Infinity;
+	for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+		const a = points[j]!;
+		const dx = points[i]!.x - a.x;
+		const dy = points[i]!.y - a.y;
+		const along = Math.max(0, Math.min(1, ((point.x - a.x) * dx + (point.y - a.y) * dy) / (dx * dx + dy * dy || 1)));
+		nearest = Math.min(nearest, Math.hypot(point.x - a.x - along * dx, point.y - a.y - along * dy));
+	}
+	return nearest;
+}
+
 const highlightsById = new WeakMap<IndexedHighlight[], Map<string, IndexedHighlight>>();
 
 export function findHighlightInIndexById(index: HighlightIndex, pageIndex: number, id: string, point?: PdfPoint): HighlightInfo | null {
@@ -1649,15 +1667,20 @@ export function findHighlightInIndexById(index: HighlightIndex, pageIndex: numbe
 		highlightsById.set(entries, byId);
 	}
 	const match = byId.get(id);
-	return match && (!point || match.geometry.polygons.some((polygon) => pointInPolygon(point, polygon))) ? indexedInfo(match) : null;
+	return match && (!point || match.geometry.polygons.some((polygon) => distanceToPolygon(point, polygon) <= HIGHLIGHT_CLICK_SLOP))
+		? indexedInfo(match) : null;
 }
 
 /** All actual highlight polygons at a point, ordered by painted area and then
- * original /Annots position. A slanted quad's bounding box is never used. */
+ * original /Annots position. A slanted quad's bounding box is never used. With
+ * none under the point, the closest one within the click slop is returned. */
 export function findHighlightsInIndexAtPoint(index: HighlightIndex, pageIndex: number, point: { x: number; y: number }): HighlightInfo[] {
 	if (!Number.isInteger(pageIndex) || pageIndex < 0 || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return [];
-	return (index.get(pageIndex) ?? [])
-		.filter((item) => item.geometry.invalidReason === null && item.geometry.polygons.some((polygon) => pointInPolygon(point, polygon)))
+	const distances = new Map((index.get(pageIndex) ?? []).filter((item) => item.geometry.invalidReason === null)
+		.map((item) => [item, Math.min(...item.geometry.polygons.map((polygon) => distanceToPolygon(point, polygon)))]));
+	const nearest = Math.min(HIGHLIGHT_CLICK_SLOP, ...distances.values());
+	const hits = [...distances.keys()].filter((item) => distances.get(item) === nearest);
+	return (nearest === 0 ? hits : hits.slice(0, 1))
 		.sort((a, b) => {
 			const areaA = a.geometry.polygons.reduce((sum, polygon) => sum + polygon.area, 0);
 			const areaB = b.geometry.polygons.reduce((sum, polygon) => sum + polygon.area, 0);
