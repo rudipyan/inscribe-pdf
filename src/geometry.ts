@@ -151,6 +151,32 @@ export function dropDegenerateRects(rects: PageLocalRect[]): PageLocalRect[] {
 	);
 }
 
+/** How much two rects may differ at the top and at the bottom, as a fraction of their height, and
+ * still count as one even line. Raised characters and other font sizes stay apart, so a highlight
+ * keeps the shape it always had. */
+const EVEN_LINE_TOLERANCE = 0.05;
+
+/** Joins neighbouring rects of the same line. Tagged PDFs, such as papers in the ACM format, store
+ * every word and every space as a separate piece of text, and a few highlighted lines then became
+ * a hundred rectangles to save, compare and draw. */
+export function joinLineRects(rects: readonly PageLocalRect[]): PageLocalRect[] {
+	const joined: PageLocalRect[] = [];
+	for (const rect of rects) {
+		const last = joined[joined.length - 1];
+		const slack = (rect.bottom - rect.top) * EVEN_LINE_TOLERANCE;
+		if (last && Math.abs(last.top - rect.top) <= slack && Math.abs(last.bottom - rect.bottom) <= slack &&
+			rect.left <= last.right + slack && rect.right >= last.left - slack) {
+			joined[joined.length - 1] = {
+				left: Math.min(last.left, rect.left),
+				top: Math.min(last.top, rect.top),
+				right: Math.max(last.right, rect.right),
+				bottom: Math.max(last.bottom, rect.bottom),
+			};
+		} else joined.push(rect);
+	}
+	return joined;
+}
+
 /** Turns a text selection's per-line rects (already page-local) into the QuadPoints
  * array for a single PDF annotation, plus the annotation's overall bounding box
  * (for its /Rect entry). One quad per rect -- a multi-line selection becomes a

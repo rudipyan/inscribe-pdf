@@ -1,3 +1,5 @@
+import { drawClipsAsPolygons } from './annotation-clip';
+
 export interface PdfPageProxyLike {
 	rotate: number;
 	render?(options: Record<string, unknown>): { promise: Promise<unknown>; cancel?(): void };
@@ -13,7 +15,7 @@ export type InPlaceRefreshResult = 'refreshed' | 'superseded' | 'unavailable';
 
 export interface PdfAnnotationLayerBuilderLike {
 	pdfPage: PdfPageProxyLike;
-	div: { remove(): void; parentNode?: unknown } | null;
+	div: ({ remove(): void; parentNode?: unknown } & Pick<ParentNode, 'querySelectorAll'>) | null;
 	annotationLayer: unknown;
 	_cancelled: boolean;
 	cancel(): void;
@@ -168,6 +170,7 @@ export async function refreshPageAnnotationLayer(
 	// PDFPageView's onAppend callback replaces its previous layer element. Keep
 	// that element attached until render() calls it, or replaceWith() does nothing.
 	oldLayer?.remove();
+	drawClipsAsPolygons(refreshedLayer);
 }
 
 export function shouldSuppressPdfViewReload(options: {

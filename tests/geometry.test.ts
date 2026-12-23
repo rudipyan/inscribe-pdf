@@ -8,6 +8,7 @@ import {
 	pointWithinRects,
 	type PageLocalRect,
 	type PdfViewportLike,
+	joinLineRects,
 } from '../src/geometry';
 import { loadFixturePage } from './helpers/pdf-fixture';
 
@@ -236,5 +237,44 @@ describe('pointWithinRects', () => {
 
 	it('rejects everything when there is no selection', () => {
 		expect(pointWithinRects({ x: 150, y: 210 }, [])).toBe(false);
+	});
+});
+
+describe('joinLineRects', () => {
+	/** Rects for consecutive pieces of text, given as [width, top, height]. */
+	const line = (left: number, ...pieces: [width: number, top: number, height: number][]) => pieces.map(([width, top, height]) => {
+		const rect = { left, top, right: left + width, bottom: top + height };
+		left += width;
+		return rect;
+	});
+
+	it('makes one rect of a line whose words and spaces are separate pieces of text', () => {
+		const words = line(60, [5, 100, 10], [2.4, 100.1, 9.9], [28, 100, 10], [2.4, 100, 10], [27, 100, 10]);
+		expect(joinLineRects([...words, ...line(60, [30, 114, 10], [3, 114, 10], [40, 114, 10])])).toEqual([
+			{ left: 60, top: 100, right: words.at(-1)!.right, bottom: 110 },
+			{ left: 60, top: 114, right: 133, bottom: 124 },
+		]);
+	});
+
+	it('joins text that runs from right to left', () => {
+		expect(joinLineRects([
+			{ left: 80, top: 100, right: 120, bottom: 110 },
+			{ left: 40, top: 100, right: 80, bottom: 110 },
+		])).toEqual([{ left: 40, top: 100, right: 120, bottom: 110 }]);
+	});
+
+	it('leaves columns, raised characters and other font sizes as they are', () => {
+		const separate = [
+			...line(60, [100, 100, 10], [4, 96, 6], [50, 100, 10], [30, 98, 14]),
+			{ left: 320, top: 98, right: 420, bottom: 112 },
+		];
+		expect(joinLineRects(separate)).toEqual(separate);
+	});
+
+	it('does not let the words of a slanted scan add up to a tall block', () => {
+		const slanted = Array.from({ length: 40 }, (_, index) => line(60 + index * 20, [20, 100 - index * 0.3, 10])[0]!);
+		const joined = joinLineRects(slanted);
+		expect(joined.length).toBeLessThan(slanted.length);
+		for (const rect of joined) expect(rect.bottom - rect.top).toBeLessThanOrEqual(10.5);
 	});
 });

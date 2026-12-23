@@ -13,12 +13,21 @@ export interface BudgetedPageView {
 	}): void;
 }
 
+const MB = 1024 * 1024;
+
+/** How much page imagery to keep. A page takes about 8 MB on a phone but 13 to
+ * 20 MB on an iPad, so one limit for both left an iPad only four pages and
+ * redrew the rest each time the reader scrolled back. PDF.js keeps ten. */
+export function pdfCanvasBudget(isTablet: boolean): number {
+	return (isTablet ? 160 : 64) * MB;
+}
+
 /** The native queue renders one adjacent page ahead. Never evict it or an
  * actively rendering/paused page, even if this leaves us above the budget. */
 export function enforcePdfCanvasBudget(
 	pages: Iterable<BudgetedPageView>,
 	visible: ReadonlySet<number>,
-	budget = 64 * 1024 * 1024,
+	budget: number,
 ): void {
 	if (!visible.size) return;
 	const visiblePages = [...visible];
@@ -41,7 +50,7 @@ export function enforcePdfCanvasBudget(
 	for (const { page, bytes } of candidates) {
 		if (total <= budget) break;
 		page.reset?.({ keepAnnotationLayer: true, keepAnnotationEditorLayer: true, keepXfaLayer: true, keepTextLayer: true });
-		diag('canvas', `released page ${page.id ?? '?'} (${Math.round(bytes / 1048576)} MB) to stay under budget`);
+		diag('canvas', `released page ${page.id ?? '?'} (${Math.round(bytes / MB)} MB) to stay under budget`);
 		total -= bytes;
 	}
 }

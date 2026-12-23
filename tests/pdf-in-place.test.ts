@@ -132,6 +132,11 @@ describe('refreshPageAnnotationLayer', () => {
 		const parent = {};
 		const oldLayer = { remove: vi.fn(), parentNode: parent };
 		const updatedPage = { rotate: 0 };
+		const highlight = {
+			style: { clipPath: 'url("#clippath_7R")' },
+			setCssStyles(styles: object) { Object.assign(this.style, styles); },
+		};
+		const svg = { parentElement: highlight, querySelectorAll: () => [{ getAttribute: () => '0.5' }] };
 		const builder = {
 			pdfPage: { rotate: 0 },
 			div: oldLayer,
@@ -140,7 +145,7 @@ describe('refreshPageAnnotationLayer', () => {
 			cancel: vi.fn(function (this: { _cancelled: boolean }) { this._cancelled = true; }),
 			render: vi.fn(async function (this: { div: object | null }) {
 				expect(oldLayer.remove).not.toHaveBeenCalled();
-				this.div = { parentNode: parent };
+				this.div = { parentNode: parent, querySelectorAll: () => [svg] };
 			}),
 		};
 		const pageView = {
@@ -153,6 +158,7 @@ describe('refreshPageAnnotationLayer', () => {
 
 		await refreshPageAnnotationLayer(pageView, updatedPage);
 
+		expect(highlight.style.clipPath).toMatch(/^polygon\(/);
 		expect(pageView.pdfPage).toBe(updatedPage);
 		expect(oldLayer.remove).toHaveBeenCalledOnce();
 		expect(builder.cancel).toHaveBeenCalledOnce();

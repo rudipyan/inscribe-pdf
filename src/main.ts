@@ -42,6 +42,7 @@ import { HighlightListModal } from './ui/highlights-modal';
 import {
 	clientRectToPageLocal,
 	dropDegenerateRects,
+	joinLineRects,
 	selectionRectsToQuadPoints,
 	HIGHLIGHT_EXPAND_TOP,
 	HIGHLIGHT_EXPAND_BOTTOM,
@@ -113,6 +114,7 @@ import {
 import { classifyPdfKeyboardShortcut, isPotentialPdfKeyboardShortcut } from './pdf-keyboard-shortcuts';
 import { createPdfReadingLayout, type PdfReadingLayoutController } from './pdf-reading-layout';
 import { TwoFingerTapDetector, type TouchContact } from './two-finger-tap';
+import { pdfCanvasBudget } from './pdf-canvas-budget';
 import { DiagnosticsLog } from './diagnostics-log';
 import { DiagnosticsRecorder } from './diagnostics-recorder';
 import { diag, setDiagnosticsSink } from './diagnostics-sink';
@@ -306,7 +308,7 @@ function selectionSegmentsForRange(pdfView: ActivePdfView, range: Range): Select
 		for (const [pageIndex, group] of Array.from(groups).sort(([left], [right]) => left - right)) {
 			if (verifyRenderedPages && !pdfView.getPageElement(pageIndex)) return null;
 			const origin = group.textLayer.getBoundingClientRect();
-			const rects = dropDegenerateRects(group.rects.map((rect) => clientRectToPageLocal(rect, { x: origin.left, y: origin.top })));
+			const rects = joinLineRects(dropDegenerateRects(group.rects.map((rect) => clientRectToPageLocal(rect, { x: origin.left, y: origin.top }))));
 			const text = group.text.join('');
 			if (rects.length === 0 || !normalizeQuote(text)) return null;
 			segments.push({ pageIndex, textLayer: group.textLayer, pageLocalRects: rects, viewport: group.viewport, text });
@@ -495,7 +497,7 @@ export default class PdfHighlighterPlugin extends Plugin {
 	private noteMarkerRetryTimer = 0;
 	private toolbarRetryTimer = 0;
 	private cancelSessionPrewarm?: () => void;
-	private readonly pdfCanvasBudgets = new Map<HTMLElement, { file: TFile; dispose: () => void }>();
+	private readonly iosPageWatchers = new Map<HTMLElement, { file: TFile; dispose: () => void }>();
 	private noteMarkerPositions: NoteMarkerPositions | null = null;
 	private readonly pdfLinkReturns = new Map<HTMLElement, { file: TFile; controller: PdfLinkReturnController }>();
 	private readonly annotationHistory = new PdfAnnotationHistory<TFile>();
@@ -816,10 +818,10 @@ export default class PdfHighlighterPlugin extends Plugin {
 		binding.registerDomEvent(ownerWindow, 'unload', () => {
 			this.exitPdfFocusMode(ownerDocument, false);
 			this.disposePdfReadingLayoutsFor(ownerDocument);
-			for (const [container, state] of this.pdfCanvasBudgets) {
+			for (const [container, state] of this.iosPageWatchers) {
 				if (container.ownerDocument !== ownerDocument) continue;
 				state.dispose();
-				this.pdfCanvasBudgets.delete(container);
+				this.iosPageWatchers.delete(container);
 			}
 			for (const container of this.noteMarkerViews.keys()) {
 				if (container.ownerDocument === ownerDocument) this.disposeNoteMarkersForView(container);
@@ -1212,8 +1214,8 @@ export default class PdfHighlighterPlugin extends Plugin {
 		for (const ownerDocument of [...this.pdfFocusModes.keys()]) this.exitPdfFocusMode(ownerDocument, false);
 		for (const { controller } of this.pdfReadingLayouts.values()) controller.dispose();
 		this.pdfReadingLayouts.clear();
-		for (const { dispose } of this.pdfCanvasBudgets.values()) dispose();
-		this.pdfCanvasBudgets.clear();
+		for (const { dispose } of this.iosPageWatchers.values()) dispose();
+		this.iosPageWatchers.clear();
 		for (const state of this.annotationToolbars.values()) {
 			this.clearAnnotationToolbarAppearance(state);
 			state.regionSelection?.dispose();
@@ -1279,15 +1281,15 @@ export default class PdfHighlighterPlugin extends Plugin {
 		this.syncPdfReadingLayouts(views);
 		if (Platform.isIosApp) {
 			const live = new Map(views.map((view) => [view.containerEl, view.file]));
-			for (const [container, state] of this.pdfCanvasBudgets) {
+			for (const [container, state] of this.iosPageWatchers) {
 				if (live.get(container) === state.file) continue;
 				state.dispose();
-				this.pdfCanvasBudgets.delete(container);
+				this.iosPageWatchers.delete(container);
 			}
 			for (const view of views) {
-				if (this.pdfCanvasBudgets.has(view.containerEl)) continue;
-				const dispose = view.watchCanvasBudget?.();
-				if (dispose) this.pdfCanvasBudgets.set(view.containerEl, { file: view.file, dispose });
+				if (this.iosPageWatchers.has(view.containerEl)) continue;
+				const stops = [view.watchCanvasBudget?.(pdfCanvasBudget(Platform.isTablet)), view.watchAnnotationClips?.()].filter((stop) => stop !== undefined);
+				if (stops.length) this.iosPageWatchers.set(view.containerEl, { file: view.file, dispose: () => { for (const stop of stops) stop(); } });
 			}
 		}
 		this.syncPendingHighlightOverlays(views);

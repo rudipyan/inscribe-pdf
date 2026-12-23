@@ -1,3 +1,4 @@
+import { drawClipsAsPolygons } from './annotation-clip';
 import { enforcePdfCanvasBudget, type BudgetedPageView } from './pdf-canvas-budget';
 // The ONLY module that touches undocumented Obsidian/PDF.js internals. If an
 // Obsidian update breaks this, it breaks here -- one file, typed surface, loud
@@ -177,7 +178,10 @@ export interface ActivePdfView {
 		onPageRendered: (pageIndex: number) => void,
 		onScaleChanging?: (event?: PdfScaleChangingEvent) => void,
 	): (() => void) | null;
-	watchCanvasBudget?(): (() => void) | undefined;
+	/** Release far-away page images once they take more than `budget` bytes, or the tab is in the background. */
+	watchCanvasBudget?(budget: number): (() => void) | undefined;
+	/** Give every drawn page annotation clips that WebKit can scroll smoothly. */
+	watchAnnotationClips?(): (() => void) | undefined;
 	cancelInPlacePdfWrite(token: InPlacePdfWriteToken): void;
 	/** Full reload for compatibility fallback after an in-place refresh fails. */
 	forceReload(): Promise<void>;
@@ -1471,12 +1475,13 @@ function buildPdfView(leaf: WorkspaceLeaf, app: App): ActivePdfView | null {
 			};
 		},
 
-		watchCanvasBudget() {
+		watchCanvasBudget(budget) {
 			const bus = view.viewer?.child?.pdfViewer?.eventBus;
 			if (!bus?._on || !bus._off || !pdfViewer.getCachedPageViews || !pdfViewer._getVisiblePages) return undefined;
 			const win = view.containerEl.ownerDocument.defaultView;
 			if (!win) return undefined;
 			let timer = 0;
+			let reading: ReadonlySet<number> = new Set();
 			const schedule = () => {
 				if (timer) return;
 				timer = win.setTimeout(() => {
@@ -1485,7 +1490,9 @@ function buildPdfView(leaf: WorkspaceLeaf, app: App): ActivePdfView | null {
 						if (view.file !== file || getLivePdfViewer(view) !== pdfViewer) return;
 						const visible = pdfViewer._getVisiblePages?.().ids;
 						const pages = pdfViewer.getCachedPageViews?.();
-						if (visible && pages) enforcePdfCanvasBudget(pages, visible);
+						if (visible?.size) reading = visible;
+						// A tab in the background shows no page. It keeps the ones the reader comes back to.
+						if (pages) enforcePdfCanvasBudget(pages, reading, visible?.size ? budget : 0);
 					} catch { /* Leave the native cache alone when this viewer is closing or unsupported. */ }
 				}, 200);
 			};
@@ -1497,13 +1504,30 @@ function buildPdfView(leaf: WorkspaceLeaf, app: App): ActivePdfView | null {
 			bus._on('pagerendered', schedule);
 			bus._on('updateviewarea', schedule);
 			bus._on('scalechanging', onScale);
+			const tab = new win.ResizeObserver(schedule);
+			tab.observe(view.containerEl);
 			schedule();
 			return () => {
 				win.clearTimeout(timer);
+				tab.disconnect();
 				bus._off('pagerendered', schedule);
 				bus._off('updateviewarea', schedule);
 				bus._off('scalechanging', onScale);
 			};
+		},
+
+		watchAnnotationClips() {
+			const bus = view.viewer?.child?.pdfViewer?.eventBus;
+			if (!bus?._on || !bus._off) return undefined;
+			const onRendered = (event: { pageNumber?: number; source?: { id?: number } }) => {
+				const pageNumber = event.pageNumber ?? event.source?.id;
+				if (view.file !== file || !pageNumber) return;
+				const page = pdfViewer.getPageView(pageNumber - 1)?.div;
+				if (page) drawClipsAsPolygons(page);
+			};
+			bus._on('annotationlayerrendered', onRendered);
+			drawClipsAsPolygons(view.containerEl);
+			return () => bus._off?.('annotationlayerrendered', onRendered);
 		},
 
 		cancelInPlacePdfWrite(token: InPlacePdfWriteToken): void {

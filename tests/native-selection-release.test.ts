@@ -224,7 +224,8 @@ it('keeps full quote and fragment capture for actual annotation saving', () => {
  const node = Object.assign(f.selection.anchorNode, { nodeType: 3, data: 'Selected passage', isConnected: true, parentElement: null as any });
  const layer = { matches: () => true, contains: (value: unknown) => value === layer || value === node, getBoundingClientRect: () => ({ left: 10, top: 20 }) };
  node.parentElement = { closest: () => layer };
- const nativeRects = [{ left: 30, top: 40, right: 130, bottom: 60, width: 100, height: 20 }];
+ // A word, a space and a word on one line are saved as one rectangle.
+ const nativeRects = [[30, 40], [70, 4], [74, 56]].map(([left, width]) => ({ left, top: 40, right: left! + width!, bottom: 60, width, height: 20 }));
  const nodeRange = { selectNodeContents: vi.fn(), setStart: vi.fn(), setEnd: vi.fn(), getClientRects: vi.fn(() => nativeRects) };
  const range = { startContainer: node, endContainer: node, commonAncestorContainer: node, intersectsNode: () => true, compareBoundaryPoints: () => 0, toString: () => node.data };
  Object.assign(f.doc, { createRange: vi.fn(() => nodeRange) });

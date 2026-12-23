@@ -33,8 +33,8 @@ function makeViewer() {
 	const builder = {
 		pdfPage: { rotate: 0 }, div: { remove: vi.fn() }, annotationLayer: {}, _cancelled: false,
 		cancel: vi.fn(),
-		render: vi.fn(async function (this: { div: { remove: ReturnType<typeof vi.fn> } | null }) {
-			this.div = { remove: vi.fn() };
+		render: vi.fn(async function (this: { div: object | null }) {
+			this.div = { remove: vi.fn(), querySelectorAll: () => [] };
 		}),
 	};
 	const page = { pdfPage: { rotate: 0 }, pdfPageRotate: 0, viewport: { width: 600, height: 800 }, structTreeLayer: null, annotationLayer: builder, canvas,
@@ -104,6 +104,79 @@ it('defers selected-outline rebuilds during scale bursts and ignores disposed ca
  expect(createDiv).toHaveBeenCalledOnce(); vi.advanceTimersByTime(150); expect(createDiv).toHaveBeenCalledTimes(2);
  scale(); rendered({ pageNumber: 1 }); clear(); vi.runAllTimers(); rendered({ pageNumber: 1 }); scale();
  expect(createDiv).toHaveBeenCalledTimes(2); expect(listeners.size).toBe(0); expect(vi.getTimerCount()).toBe(0);
+});
+
+function makeDrawnPages(f: ReturnType<typeof makeViewer>) {
+	vi.useFakeTimers();
+	const pages = [1, 2, 3, 4, 5].map((id) => ({ id, canvas: { width: 1000, height: 1000 }, renderingState: 3, reset: vi.fn() }));
+	const tab = { visible: [1], resized: () => {}, disconnect: vi.fn() };
+	Object.assign(f.pdfViewer, { getCachedPageViews: () => new Set(pages), _getVisiblePages: () => ({ ids: new Set(tab.visible) }) });
+	Object.assign(f.application, { eventBus: { _on() {}, _off() {} } });
+	Object.assign(f.rawView.containerEl.ownerDocument.defaultView, {
+		setTimeout, clearTimeout,
+		ResizeObserver: class {
+			constructor(resized: () => void) { tab.resized = resized; }
+			observe() {}
+			disconnect() { tab.disconnect(); }
+		},
+	});
+	return { tab, released: () => pages.filter((page) => page.reset.mock.calls.length).map(({ id }) => id) };
+}
+
+it('releases page images only beyond the limit it was given', () => {
+	const f = makeViewer();
+	const { released } = makeDrawnPages(f);
+	f.view.watchCanvasBudget!(20_000_000)!();
+	const stopRoomy = f.view.watchCanvasBudget!(20_000_000)!;
+	vi.runAllTimers(); expect(released()).toEqual([]); stopRoomy();
+	const stopTight = f.view.watchCanvasBudget!(12_000_000)!;
+	vi.runAllTimers(); expect(released()).toEqual([4, 5]); stopTight();
+});
+
+it('keeps only the pages around the reading position while its tab is in the background', () => {
+	const f = makeViewer();
+	const { tab, released } = makeDrawnPages(f);
+	tab.visible = [4];
+	const stop = f.view.watchCanvasBudget!(100_000_000)!;
+	vi.runAllTimers(); expect(released()).toEqual([]);
+	tab.visible = []; tab.resized();
+	vi.runAllTimers(); expect(released()).toEqual([1, 2]);
+	stop(); expect(tab.disconnect).toHaveBeenCalledOnce();
+});
+
+it('gives pages already drawn and pages drawn later light clip shapes, for this PDF only', () => {
+	const f = makeViewer();
+	const drawnPage = () => {
+		const highlight = {
+			style: { clipPath: 'url("#clippath_7R")' },
+			setCssStyles(styles: object) { Object.assign(this.style, styles); },
+		};
+		const svg = { parentElement: highlight, querySelectorAll: () => [{ getAttribute: () => '0.5' }] };
+		return { highlight, querySelectorAll: () => [svg] };
+	};
+	const listeners = new Map<string, (event: { pageNumber: number }) => void>();
+	Object.assign(f.application, { eventBus: {
+		_on: (name: string, fn: (event: { pageNumber: number }) => void) => listeners.set(name, fn),
+		_off: (name: string, fn: unknown) => { if (listeners.get(name) === fn) listeners.delete(name); },
+	} });
+	const already = drawnPage();
+	Object.assign(f.rawView.containerEl, { querySelectorAll: already.querySelectorAll });
+	const stop = f.view.watchAnnotationClips!()!;
+	expect(already.highlight.style.clipPath).toMatch(/^polygon\(/);
+
+	const later = drawnPage();
+	Object.assign(f.page, { div: later });
+	const rendered = listeners.get('annotationlayerrendered')!;
+	rendered({ pageNumber: 1 });
+	expect(later.highlight.style.clipPath).toMatch(/^polygon\(/);
+
+	const other = drawnPage();
+	Object.assign(f.page, { div: other });
+	f.rawView.file = { path: 'another.pdf' };
+	rendered({ pageNumber: 1 });
+	expect(other.highlight.style.clipPath).toMatch(/^url\(/);
+	stop();
+	expect(listeners.size).toBe(0);
 });
 
 it('follows native page navigation across file changes in one pane and unregisters exact callbacks', () => {
