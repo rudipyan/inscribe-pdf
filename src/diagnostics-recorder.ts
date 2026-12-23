@@ -1,14 +1,18 @@
-// Feeds a DiagnosticsLog from a live Obsidian window: main-thread stalls,
-// every zoom event (combined per frame), and single scroll events that jump far (the "snaps back"
-// symptom). Only runs while recording is on.
+// Feeds a DiagnosticsLog from a live Obsidian window: main-thread stalls, the
+// frame rate of each scroll and pinch, every zoom event (combined per frame),
+// and single scroll events that jump far (the "snaps back" symptom). Only runs
+// while recording is on.
 import type { ActivePdfView, PdfScaleChangingEvent } from './obsidian-pdf-internals';
 import type { DiagnosticsLog } from './diagnostics-log';
+import { FramePace } from './frame-pace';
 
 const STALL_THRESHOLD_MS = 200;
 
 export class DiagnosticsRecorder {
 	private frame = 0;
 	private lastFrameAt = 0;
+	private readonly pace = new FramePace();
+	private pacedView: ActivePdfView | null = null;
 	private readonly watched = new Map<HTMLElement, { file: unknown; scroller: HTMLElement | null; dispose: () => void }>();
 
 	constructor(private readonly log: DiagnosticsLog, private readonly win: Window) {}
@@ -30,6 +34,8 @@ export class DiagnosticsRecorder {
 				this.log.record('stall', `${Math.round(gap)}ms without a frame`);
 			}
 			this.lastFrameAt = at;
+			const pace = this.pace.frame(at);
+			if (pace) this.log.record('pace', `${pace}, page ${safe(() => this.pacedView!.getCurrentPageNumber())}`);
 			this.frame = this.win.requestAnimationFrame(tick);
 		};
 		this.frame = this.win.requestAnimationFrame(tick);
@@ -67,8 +73,13 @@ export class DiagnosticsRecorder {
 		let zoomFrame = 0;
 		let zoomEvents = 0;
 		let lastEvent: PdfScaleChangingEvent | undefined;
+		const moved = (kind: string) => {
+			this.pacedView = view;
+			this.pace.moved(kind, this.win.performance.now());
+		};
 		const onScroll = () => {
 			if (!scroller) return;
+			moved('scroll');
 			const dy = scroller.scrollTop - lastTop;
 			const dx = scroller.scrollLeft - lastLeft;
 			if (Math.abs(dy) > scroller.clientHeight * 0.9 || Math.abs(dx) > 120) {
@@ -80,6 +91,7 @@ export class DiagnosticsRecorder {
 		// Every zoom event, combined once per frame, so a pinch that snaps
 		// back within a moment still shows both steps and any named preset.
 		const onScaleChanging = (event?: PdfScaleChangingEvent) => {
+			moved('zoom');
 			lastEvent = event;
 			zoomEvents++;
 			if (zoomFrame) return;
