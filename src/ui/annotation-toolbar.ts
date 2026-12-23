@@ -5,6 +5,12 @@ import { createPomodoroButton } from './pomodoro';
 import type { PomodoroTimer } from '../pomodoro';
 import type { IconPopup } from './icon-popup';
 import { createPageNavigation, type PageNavigationActions } from './page-navigation';
+import { fitToolbar } from './toolbar-fit';
+
+/** Narrowest a color button gets when the colors have to squeeze in beside Select. */
+const SLIM_COLOR_WIDTH = 30;
+/** `.study-pdf-toolbar-separator` with its margins. */
+const SEPARATOR_WIDTH = 5;
 
 let nextToolbarRestoreId = 0;
 
@@ -84,10 +90,9 @@ export function createAnnotationToolbar(
 	el.setAttribute('aria-label', 'PDF reading and annotation controls');
 
 	const inner = el.createDiv({ cls: 'study-pdf-toolbar-inner' });
-	const scrollFrame = inner.createDiv({ cls: 'study-pdf-toolbar-scroll-frame' });
-	const leading = scrollFrame.createDiv({ cls: 'study-pdf-toolbar-scroll' });
-	leading.setAttribute('role', 'group');
-	leading.setAttribute('aria-label', 'Annotation and PDF navigation controls');
+	const main = inner.createDiv({ cls: 'study-pdf-toolbar-main' });
+	main.setAttribute('role', 'group');
+	main.setAttribute('aria-label', 'Annotation and PDF navigation controls');
 	const pinned = inner.createDiv({ cls: 'study-pdf-toolbar-pinned' });
 	pinned.setAttribute('role', 'group');
 	pinned.setAttribute('aria-label', 'Study timer, full screen, and highlights controls');
@@ -98,8 +103,7 @@ export function createAnnotationToolbar(
 	const nativeControls = nativeToolbar.querySelector<HTMLElement>(':scope > .pdf-toolbar-left');
 	const nativeControlsPlaceholder = nativeControls?.ownerDocument.createElement('div') ?? null;
 	const restoreId = nativeControls ? `${Date.now()}-${++nextToolbarRestoreId}` : null;
-	const scrollContent = leading.createDiv({ cls: 'study-pdf-toolbar-scroll-content' });
-	const selectionTools = scrollContent.createDiv({ cls: 'study-pdf-toolbar-selection' });
+	const selectionTools = main.createDiv({ cls: 'study-pdf-toolbar-selection' });
 	const sidebar = selectionTools.createDiv({ cls: 'study-pdf-toolbar-sidebar' });
 	sidebar.setAttribute('role', 'group');
 	sidebar.setAttribute('aria-label', 'PDF sidebar controls');
@@ -147,7 +151,7 @@ export function createAnnotationToolbar(
 		pageGroup.hidden = !pageInput && !pageNumbers;
 	}
 
-	const createGroup = (className: string, label: string, parent = scrollContent) => {
+	const createGroup = (className: string, label: string, parent = main) => {
 		const group = parent.createDiv({ cls: className });
 		group.setAttribute('role', 'group');
 		group.setAttribute('aria-label', label);
@@ -207,6 +211,13 @@ export function createAnnotationToolbar(
 	saveStatusEl.addEventListener('click', () => {
 		if (saveStatusEl.dataset.state === 'error') actions.onRetrySave?.();
 	});
+	const more = createButton(pinned, 'more-horizontal', 'More tools', 'study-pdf-action-button', () => setExpanded(!el.classList.contains('is-expanded')));
+	more.hidden = true;
+	const setExpanded = (expanded: boolean) => {
+		el.classList.toggle('is-expanded', expanded);
+		more.setAttribute('aria-expanded', String(expanded));
+	};
+	setExpanded(false);
 	const focus = createButton(pinned, 'maximize-2', 'Full screen', 'study-pdf-action-button study-pdf-action-focus', actions.onFocus);
 	const overviewSeparator = pinned.createDiv({ cls: 'study-pdf-toolbar-separator' });
 	overviewSeparator.setAttribute('aria-hidden', 'true');
@@ -215,6 +226,61 @@ export function createAnnotationToolbar(
 	overview.setAttribute('aria-label', 'PDF overview');
 	createButton(overview, 'list-checks', 'Show all highlights and notes', 'study-pdf-action-button', actions.onShowHighlights);
 	let focusIconActive: boolean | null = null;
+
+	let timerInUse = false;
+	const fit = () => {
+		if (!inner.clientWidth) return; // A hidden pane is measured once it shows.
+		// The wide layout shows every tool at its natural width.
+		el.classList.remove('is-compact');
+		if (main.scrollWidth <= main.clientWidth) {
+			more.hidden = true;
+			setExpanded(false);
+			return;
+		}
+		const gap = parseFloat(el.ownerDocument.defaultView?.getComputedStyle(inner).columnGap ?? '') || 0;
+		const width = (node: HTMLElement | null | undefined) => node?.getBoundingClientRect().width ?? 0;
+		const timer = pomodoro?.button;
+		const pinnedWidth = [width(saveStatusEl), width(focus), SEPARATOR_WIDTH, width(overview)]
+			.reduce((sum, item) => item ? sum + item + gap : sum, 0);
+		const tools: { nodes: HTMLElement[]; width: number }[] = [
+			{ nodes: [highlight, area], width: width(highlight) + width(area) - gap }, // Joined to Select.
+			{ nodes: [history], width: width(history) },
+			{ nodes: [pageGroup], width: width(pageGroup) },
+			{ nodes: timer ? [timer] : [], width: timerInUse ? 0 : width(timer) },
+			{ nodes: [sidebar, sidebarSeparator], width: sidebar.hidden ? 0 : width(sidebar) + gap + SEPARATOR_WIDTH },
+			{ nodes: [appearance], width: width(appearance) },
+			{ nodes: nativeControls ? [nativeControls] : [], width: width(nativeControls) },
+		];
+		const { colors, tucked } = fitToolbar({
+			available: inner.clientWidth - pinnedWidth - 1, // Widths can be fractions of a pixel.
+			gap,
+			always: width(select) + (timerInUse ? gap + width(timer) : 0),
+			more: width(focus), // The same size as "More tools", which is still hidden.
+			colors: { full: width(palette), slim: SLIM_COLOR_WIDTH * colorButtons.size },
+		}, tools.filter((tool) => tool.width > 0));
+		for (const tool of tools) {
+			for (const node of tool.nodes) node.classList.toggle('is-tucked', tucked.includes(tool));
+		}
+		modes.classList.toggle('is-split', highlight.classList.contains('is-tucked'));
+		el.classList.toggle('is-colors-slim', colors === 'slim');
+		el.classList.toggle('is-colors-below', colors === 'below');
+		more.hidden = tucked.length === 0;
+		if (more.hidden) setExpanded(false);
+		el.classList.add('is-compact');
+		el.getBoundingClientRect(); // Settle the layout, or other size observers see the wide one measured above.
+	};
+	// Runs between layout and paint, so a resize never shows a half-fitted row.
+	// The pane is watched rather than the toolbar, whose height changes with its rows.
+	const Observer = el.ownerDocument.defaultView?.ResizeObserver;
+	const observer = Observer ? new Observer(fit) : null;
+	for (const node of [el.parentElement, pageGroup, pomodoro?.button]) if (node) observer?.observe(node);
+	const stopWatchingTimer = actions.pomodoro?.subscribe((state) => {
+		// A paused countdown still counts as in use, so it is not forgotten behind "More tools".
+		const inUse = state.running || state.phase === 'break' || state.remainingSeconds !== state.studyMinutes * 60;
+		if (inUse === timerInUse) return;
+		timerInUse = inUse;
+		fit();
+	});
 
 	const onMouseDown = (event: MouseEvent) => {
 		if (event.button !== 0) return;
@@ -231,6 +297,7 @@ export function createAnnotationToolbar(
 		focusButton: focus,
 		update(colors, colorId, highlighting, historyStatus, focusActive, readingAppearance, areaSelecting = false, saveStatus = { status: 'idle' }) {
 			const nextSignature = JSON.stringify(colors);
+			const needsFit = signature !== nextSignature || saveStatusEl.hidden === (saveStatus.status === 'error');
 			if (signature !== nextSignature) {
 				signature = nextSignature;
 				palette.empty();
@@ -279,13 +346,17 @@ export function createAnnotationToolbar(
 				saveStatusEl.setAttribute('aria-label', 'Could not save annotations. Click to retry.');
 				setTooltip(saveStatusEl, errorLabel);
 			}
+			if (needsFit) fit();
 		},
 		destroy() {
+			observer?.disconnect();
+			stopWatchingTimer?.();
 			pageNavigation?.destroy();
 			pomodoroPopup?.hide();
 			pomodoro?.dispose();
 			appearancePopup?.hide();
 			appearancePopup = null;
+			nativeControls?.classList.remove('is-tucked');
 			restoreNativePdfToolbarControls(el, nativeToolbar);
 			el.removeEventListener('mousedown', onMouseDown);
 			el.removeEventListener('pointerdown', actions.onPress);

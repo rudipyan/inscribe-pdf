@@ -35,7 +35,9 @@ export function createPageNavigation(group: HTMLElement, actions: PageNavigation
 	let disposed = false;
 	let updateQueued = false;
 	const readPosition = () => {
-		const position = actions.getPagePosition();
+		let position: { page: number; total: number } | null = null;
+		// The native toolbar changes once more while its viewer is being closed.
+		try { position = actions.getPagePosition(); } catch { /* There is no page to show. */ }
 		return position && Number.isInteger(position.total) && position.total >= 1 &&
 			Number.isInteger(position.page) && position.page >= 1 && position.page <= position.total ? position : null;
 	};
@@ -43,6 +45,8 @@ export function createPageNavigation(group: HTMLElement, actions: PageNavigation
 		const position = readPosition();
 		label.textContent = position ? String(position.page) : '—';
 		totalLabel.textContent = position ? String(position.total) : '—';
+		// Room for the longest page number, so the toolbar stays still while reading.
+		trigger.style.setProperty('--study-pdf-page-digits', String(totalLabel.textContent.length));
 		trigger.disabled = !position;
 		trigger.setAttribute('aria-label', position ? `PDF page ${position.page} of ${position.total}. Jump to page` : 'PDF page position unavailable');
 		const detail = nativeInput.type === 'text' && nativeInput.value ? `Printed page label: ${nativeInput.value}` : '';

@@ -332,7 +332,20 @@
 	border: 1px solid var(--background-modifier-border-hover);
 }
 
-/* "Show all highlights and notes" modal */
+/* Group names are for screen readers. Obsidian would pop them up as tooltips
+   over every gap between the buttons. :where() lets the tools that opt out of
+   tooltips further down keep doing so. */
+:where(.study-pdf-candidate-modal, .study-pdf-annotation-toolbar, .study-pdf-list) {
+	--no-tooltip: true;
+}
+
+:where(.study-pdf-candidate-modal, .study-pdf-annotation-toolbar, .study-pdf-list)
+	:where(button, .clickable-icon, .study-pdf-highlight-endpoint) {
+	--no-tooltip: false;
+}
+
+/* "Show all highlights and notes" modal. Only the rows scroll, so the search
+   box, filters and buttons stay in reach. */
 .study-pdf-list {
 	display: flex;
 	flex-direction: column;
@@ -647,41 +660,13 @@
 	max-width: 100%;
 	min-width: 0;
 }
-.study-pdf-toolbar-scroll-frame { position: relative; flex: 1 1 0%; min-width: 0; }
-.study-pdf-toolbar-scroll-frame::after {
-	position: absolute;
-	inset-block: 0 3px;
-	inset-inline-end: 0;
-	width: 12px;
-	content: '';
-	pointer-events: none;
-	background: linear-gradient(to right, transparent, var(--study-pdf-toolbar-surface));
-}
-.study-pdf-toolbar-scroll {
-	display: flex;
-	align-items: center;
-	min-width: 0;
-	width: 100%;
-	overflow-x: auto;
-	overflow-y: hidden;
-	overscroll-behavior-x: contain;
-	scrollbar-width: thin;
-	scrollbar-color: var(--background-modifier-border-hover) transparent;
-}
-@supports selector(::-webkit-scrollbar) {
-	.study-pdf-toolbar-scroll { scrollbar-width: auto; scrollbar-color: auto; }
-	.study-pdf-toolbar-scroll::-webkit-scrollbar { height: 3px; }
-	.study-pdf-toolbar-scroll::-webkit-scrollbar-track { background: transparent; }
-	.study-pdf-toolbar-scroll::-webkit-scrollbar-thumb { background: var(--background-modifier-border-hover); border-radius: 3px; }
-}
-.study-pdf-toolbar-scroll-content {
+.study-pdf-toolbar-main {
 	display: grid;
+	flex: 1 1 0%;
 	grid-template-columns: minmax(max-content, 1fr) auto minmax(max-content, 1fr);
-	flex: 0 0 auto;
 	align-items: center;
 	gap: 4px;
-	width: max-content;
-	min-width: 100%;
+	min-width: 0;
 	box-sizing: border-box;
 	padding-inline-end: 12px;
 }
@@ -717,7 +702,8 @@
 	align-items: center;
 	justify-content: center;
 	gap: 5px;
-	min-width: 48px;
+	/* Two page numbers and the slash, plus the gaps and padding. */
+	min-width: max(48px, calc((2 * var(--study-pdf-page-digits, 1) + 0.7) * 1ch + 26px));
 	min-height: 32px;
 	padding: 0 8px;
 	border: 0;
@@ -796,12 +782,52 @@
 	.study-pdf-toolbar-sidebar .clickable-icon,
 	.study-pdf-toolbar-reading > .pdf-toolbar-left button,
 	.study-pdf-toolbar-reading > .pdf-toolbar-left .clickable-icon { width: 44px; min-width: 44px; min-height: 44px; }
-	.study-pdf-toolbar-page .study-pdf-page-trigger { min-width: 52px; min-height: 44px; font-size: 14px; }
+	.study-pdf-toolbar-page .study-pdf-page-trigger {
+		min-width: max(48px, calc((2 * var(--study-pdf-page-digits, 1) + 0.7) * 1ch + 30px));
+		min-height: 44px;
+		padding-inline: 10px;
+		font-size: 14px;
+	}
 	.study-pdf-page-entry input { height: 44px; }
 	.study-pdf-page-entry .study-pdf-page-go { width: 44px; min-width: 44px; height: 44px; }
 }
-.study-pdf-annotation-toolbar .study-pdf-save-status[hidden] { display: none; }
+.study-pdf-annotation-toolbar .study-pdf-tool-button[hidden] { display: none; }
 .study-pdf-annotation-toolbar .study-pdf-save-status[data-state="error"] { cursor: pointer; }
+
+/* A pane too narrow for one row. The wrappers dissolve, so every group becomes
+   an item of the same row, and what does not fit waits behind "More tools".
+   annotation-toolbar.ts decides which. */
+.study-pdf-annotation-toolbar.is-compact .study-pdf-toolbar-inner {
+	flex-wrap: wrap;
+	justify-content: flex-end;
+	row-gap: 0;
+}
+.study-pdf-annotation-toolbar.is-compact
+	:is(.study-pdf-toolbar-main, .study-pdf-toolbar-selection, .study-pdf-toolbar-reading, .study-pdf-toolbar-pinned, .study-pdf-toolbar-modes.is-split) {
+	display: contents;
+}
+.study-pdf-annotation-toolbar.is-compact .study-pdf-toolbar-history { margin-inline: 0; }
+.study-pdf-annotation-toolbar.is-compact .study-pdf-toolbar-palette { margin-inline: auto; }
+.study-pdf-annotation-toolbar.is-compact.is-colors-slim .study-pdf-toolbar-palette { flex: 1 1 0%; gap: 0; }
+.study-pdf-annotation-toolbar.is-compact.is-colors-slim button.study-pdf-annotation-color { flex: 1 1 0%; width: auto; min-width: 0; }
+.study-pdf-annotation-toolbar.is-compact.is-colors-below .study-pdf-toolbar-palette {
+	order: 1;
+	flex: 1 0 100%;
+	flex-wrap: wrap;
+	justify-content: center;
+}
+.study-pdf-annotation-toolbar.is-compact.is-colors-below :is(.study-pdf-toolbar-modes, .is-split > :first-child) { margin-inline-end: auto; }
+.study-pdf-annotation-toolbar.is-compact .is-tucked { order: 3; }
+.study-pdf-annotation-toolbar.is-compact:not(.is-expanded) .is-tucked { display: none; }
+.study-pdf-annotation-toolbar.is-compact.is-expanded .study-pdf-toolbar-inner::after {
+	order: 2;
+	flex: 0 0 100%;
+	height: 1px;
+	margin-block: 2px;
+	background: var(--background-modifier-border);
+	content: '';
+}
+
 .study-pdf-save-dot {
 	width: 8px;
 	height: 8px;

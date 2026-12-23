@@ -13,6 +13,8 @@ class Node extends EventTarget {
 	dataset: Record<string, string> = {};
 	textContent = ''; isConnected = true;
 	attributes = new Map<string, string>();
+	cssVars = new Map<string, string>();
+	style = { setProperty: (key: string, value: string) => { this.cssVars.set(key, value); } };
 	select = vi.fn();
 	constructor(readonly doc: FixtureDocument, readonly tag = 'div', readonly cls = '') { super(); }
 	get ownerDocument() { return this.doc; }
@@ -97,6 +99,17 @@ describe('position-first page navigation', () => {
 		f.trigger.dispatchEvent(new Event('click'));
 		expect(f.actions.onPagePopupOpen).not.toHaveBeenCalled(); f.control.destroy();
 	});
+	it('shows no page instead of raising an error when its toolbar changes while the PDF is closing', async () => {
+		const f = fixture();
+		f.actions.getPagePosition = () => { throw new Error('could not find the PDF viewer internals'); };
+		f.pageChanged();
+		const failed = vi.fn(); process.once('unhandledRejection', failed); process.once('uncaughtException', failed);
+		await new Promise((resolve) => setTimeout(resolve));
+		process.off('unhandledRejection', failed); process.off('uncaughtException', failed);
+		expect(failed).not.toHaveBeenCalled();
+		expect(f.trigger.attributes.get('aria-label')).toBe('PDF page position unavailable');
+		f.control.destroy();
+	});
 	it('distinguishes printed label from physical position and keeps native nodes in the toolbar', () => {
 		const f = fixture(); const { panel, draft } = f.open();
 		expect(f.trigger.attributes.get('aria-label')).toBe('PDF page 4 of 15. Jump to page');
@@ -134,6 +147,16 @@ describe('position-first page navigation', () => {
 		expect(f.stopWatching).toHaveBeenCalledOnce();
 		expect(f.actions.pageKeymap.popScope).toHaveBeenCalledOnce();
 		expect(f.doc.body.find(node => node.cls.includes('study-pdf-page-popup'))).toBeUndefined();
+	});
+
+	it('reserves room for the longest page number, so the toolbar does not shift from page 9 to 10', async () => {
+		const f = fixture();
+		const room = () => f.trigger.cssVars.get('--study-pdf-page-digits');
+		f.position.page = 9; f.position.total = 120; f.pageChanged(); await Promise.resolve();
+		expect(room()).toBe('3');
+		f.position.page = 100; f.pageChanged(); await Promise.resolve();
+		expect(room()).toBe('3');
+		f.control.destroy();
 	});
 
 	it('tracks ordinary scrolling when the native total text never changes', async () => {
